@@ -67,6 +67,14 @@ def test_photo_drag_and_drop(qapp, files, errors):
     assert errors == []
 
 
+def test_photo_drop_uppercase_extension(qapp, files, errors):
+    upper = files.dir / "IMG_0001.JPG"
+    upper.write_bytes(files.photo.read_bytes())
+    field = FileDropField(FileKind.PHOTO)
+    assert drag_and_drop(field, upper)
+    assert field.new_file() == upper
+
+
 def test_photo_drop_rejects_pdf(qapp, files, errors):
     field = FileDropField(FileKind.PHOTO)
     assert drag_and_drop(field, files.contract) is False

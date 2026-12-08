@@ -12,7 +12,9 @@
 
 ## Установка
 
-Нужен Python 3.11 или новее (проверено на Python 3.15, Windows 11).
+Нужен Python 3.11 или новее. Проверено на Python 3.15, Windows 11.
+
+### Windows
 
 ```powershell
 cd C:\путь\к\cafe
@@ -20,10 +22,38 @@ python -m venv .venv
 .\.venv\Scripts\python.exe -m pip install -r requirements.txt
 ```
 
+### Linux
+
+Код не зависит от Windows, но на Linux приложение не проверялось. Перед установкой учтите:
+
+- **Версия Python.** В Ubuntu 22.04 стоит Python 3.10 — он не подходит. Подходят Ubuntu 24.04, Debian 12 и новее
+  (или Python 3.11+, установленный отдельно).
+- **Системные библиотеки Qt.** Без них при запуске появится ошибка
+  `Could not load the Qt platform plugin "xcb"`. Для Ubuntu и Debian:
+
+```bash
+sudo apt install python3-venv libxcb-cursor0 libgl1 libegl1 libxkbcommon-x11-0 libfontconfig1
+```
+
+Установка зависимостей:
+
+```bash
+cd /путь/к/cafe
+python3 -m venv .venv
+.venv/bin/pip install -r requirements.txt
+```
+
+Дальше в командах этого README вместо `.\.venv\Scripts\python.exe` пишите `.venv/bin/python`,
+а в путях — `/` вместо `\`. Например, `.venv/bin/python scripts/demo_data.py`.
+
 ## Запуск
 
 ```powershell
-.\.venv\Scripts\python.exe -m cafe
+.\.venv\Scripts\python.exe -m cafe        # Windows
+```
+
+```bash
+.venv/bin/python -m cafe                  # Linux
 ```
 
 При первом запуске с пустой БД открывается мастер создания администратора: нужно заполнить полную карточку
@@ -88,14 +118,14 @@ data/
 .\.venv\Scripts\python.exe -m pytest
 ```
 
-255 тестов, около 30 секунд. Тесты интерфейса работают в режиме `QT_QPA_PLATFORM=offscreen`, окна на экране не появляются.
+259 тестов, около 30 секунд. Тесты интерфейса работают в режиме `QT_QPA_PLATFORM=offscreen`, окна на экране не появляются.
 
 | Файл | Что проверяется |
 |---|---|
 | `test_permissions.py` | матрица прав ролей; функции администратора недоступны официанту и повару; уволенный теряет права |
 | `test_order_status.py` | переходы статусов: все 48 сочетаний «из → в → роль», запрет пропуска и возврата, «оплачен» — только через ПКО |
 | `test_shifts.py` | состав 4–7 (минимум официант и повар), горизонт «сегодня … +5 дней», пересечения, переход через полночь, закрепление столиков |
-| `test_employee_card.py` | обязательность полей карточки, «нет отчества», фото и договор (форматы, 10 МБ, подмена расширения) |
+| `test_employee_card.py` | обязательность полей карточки, «нет отчества», фото и договор (форматы, 10 МБ, подмена расширения, расширения в верхнем регистре) |
 | `test_payment.py` | создание ПКО, сквозная нумерация, одна транзакция с переводом в «оплачен» (откат при сбое), права |
 | `test_auth.py`, `test_employees_admin.py` | вход, bcrypt, первый администратор, редактирование и увольнение |
 | `test_orders_waiter.py`, `test_orders_admin.py` | создание заказа официантом, списки официанта и повара, редактирование администратором |

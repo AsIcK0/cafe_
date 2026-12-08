@@ -8,7 +8,7 @@ from sqlalchemy import func, select
 
 from cafe.models import Role, User
 from cafe.services.errors import PermissionDenied, ValidationError
-from cafe.services.file_storage import MAX_FILE_SIZE
+from cafe.services.file_storage import MAX_FILE_SIZE, FileKind, file_dialog_filter
 
 
 def _errors(ctx, admin, data) -> dict[str, str]:
@@ -70,6 +70,25 @@ def test_file_over_10_mb_rejected(ctx, admin, make_data, files):
     big = files.dir / "big.jpg"
     big.write_bytes(b"\xff\xd8\xff" + b"\x00" * MAX_FILE_SIZE)
     assert "photo_file" in _errors(ctx, admin, make_data(photo_file=big))
+
+
+def test_uppercase_extension_accepted(ctx, admin, make_data, files):
+    upper = files.dir / "IMG_0001.JPG"
+    upper.write_bytes(files.photo.read_bytes())
+    user = ctx.employees.create_employee(admin, make_data(photo_file=upper))
+    assert user.photo_path.endswith(".jpg")
+
+
+@pytest.mark.parametrize(
+    ("kind", "expected"),
+    [
+        (FileKind.PHOTO, "*.jpg *.JPG *.jpeg *.JPEG *.png *.PNG"),
+        (FileKind.CONTRACT, "*.pdf *.PDF *.jpg *.JPG *.jpeg *.JPEG *.png *.PNG"),
+    ],
+)
+def test_file_dialog_filter_lists_both_cases(kind, expected):
+    """На Linux диалог Qt учитывает регистр: файлы с камеры (IMG_0001.JPG) должны быть видны."""
+    assert file_dialog_filter(kind).endswith(f"({expected})")
 
 
 def test_fake_extension_rejected(ctx, admin, make_data, files):
