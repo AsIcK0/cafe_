@@ -4,7 +4,6 @@ from __future__ import annotations
 from datetime import timedelta
 
 import pytest
-from openpyxl import load_workbook
 
 from cafe.models import OrderStatus, PaymentMethod
 from cafe.reports.export import export_receipt, export_report
@@ -12,6 +11,7 @@ from cafe.reports.money_words import amount_in_words
 from cafe.services.errors import BusinessRuleError, PermissionDenied, ServiceError
 
 from tests.conftest import NOW
+from tests.xlsx_reader import load_sheet
 
 
 @pytest.fixture
@@ -115,14 +115,14 @@ def test_reports_export_to_pdf_and_xlsx(ctx, admin, staff, scene, tmp_path, kind
     assert b"DejaVuSans" in data  # кириллический шрифт встроен в документ
 
     xlsx = export_report(report, tmp_path / report.default_filename("xlsx"))
-    ws = load_workbook(xlsx).active
-    assert ws["A1"].value == report.title
-    assert ws["C2"].value == report.shift
-    assert ws["C4"].value == report.author
-    assert [ws.cell(row=6, column=c).value for c in range(1, len(report.columns) + 1)] == list(report.columns)
-    assert ws.cell(row=7, column=1).value == report.rows[0].number
-    assert ws.cell(row=7, column=8).value == pytest.approx(report.rows[0].amount_kop / 100)
-    assert ws.cell(row=7, column=6).value == report.rows[0].composition  # состав по-русски
+    ws = load_sheet(xlsx)
+    assert ws["A1"] == report.title
+    assert ws["C2"] == report.shift
+    assert ws["C4"] == report.author
+    assert [ws.cell(6, c) for c in range(1, len(report.columns) + 1)] == list(report.columns)
+    assert ws.cell(7, 1) == report.rows[0].number
+    assert ws.cell(7, 8) == pytest.approx(report.rows[0].amount_kop / 100)
+    assert ws.cell(7, 6) == report.rows[0].composition  # состав по-русски
 
 
 def test_empty_report_exports(ctx, admin, make_shift, tmp_path):

@@ -4,9 +4,8 @@ from __future__ import annotations
 from datetime import timedelta
 
 import pytest
-from sqlalchemy import update
-
-from cafe.models import MenuItem, OrderStatus
+from cafe.models import OrderStatus
+from cafe.repositories import MenuRepository
 from cafe.services.errors import BusinessRuleError, PermissionDenied, ValidationError
 from cafe.services.order_service import OrderData, OrderLine
 
@@ -98,14 +97,14 @@ def test_edit_requires_items_and_guests(ctx, admin, setup):
 def test_existing_item_keeps_price_new_item_gets_current(ctx, admin, setup, menu_ids):
     order = ctx.orders.get_order(admin, setup[2]["accepted"])
     old_price = order.items[0].unit_price_kop
-    with ctx.session_factory.begin() as s:
-        s.execute(update(MenuItem).values(price_kop=MenuItem.price_kop + 1000))
+    with ctx.db.transaction() as conn:
+        conn.execute("UPDATE menu_items SET price_kop = price_kop + 1000")
     items = [*_data(order).items, OrderLine(menu_ids[6], 1)]
     result = ctx.orders.update_order(admin, order.id, _data(order, items=items))
     prices = {i.menu_item_id: i.unit_price_kop for i in result.order.items}
     assert prices[order.items[0].menu_item_id] == old_price
-    with ctx.session_factory() as s:
-        assert prices[menu_ids[6]] == s.get(MenuItem, menu_ids[6]).price_kop
+    with ctx.db.read() as conn:
+        assert prices[menu_ids[6]] == MenuRepository(conn).get(menu_ids[6]).price_kop
 
 
 def test_waiter_cannot_use_admin_edit(ctx, staff, setup):

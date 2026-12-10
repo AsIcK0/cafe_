@@ -5,11 +5,12 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
-from sqlalchemy import select
 
 from cafe.bootstrap import AppContext, build_context
 from cafe.config import Settings
-from cafe.models import CafeTable, EmployeeStatus, MenuItem, Order, OrderItem, OrderStatus, Role, Shift
+from cafe.db import dt_to_db
+from cafe.models import EmployeeStatus, OrderStatus, Role, Shift
+from cafe.repositories import MenuRepository, OrderRepository, TableRepository
 from cafe.services import auth_service
 from cafe.services.clock import FixedClock
 from cafe.services.employee_service import EmployeeData
@@ -23,8 +24,8 @@ PDF_BYTES = b"%PDF-1.4\n%test\n"
 
 
 @pytest.fixture(autouse=True)
-def fast_bcrypt(monkeypatch):
-    monkeypatch.setattr(auth_service, "BCRYPT_ROUNDS", 4)
+def fast_hashing(monkeypatch):
+    monkeypatch.setattr(auth_service, "PBKDF2_ITERATIONS", 1000)
 
 
 @pytest.fixture
@@ -34,7 +35,7 @@ def clock() -> FixedClock:
 
 @pytest.fixture
 def ctx(tmp_path: Path, clock: FixedClock):
-    context = build_context(Settings(data_dir=tmp_path / "data", database_url="sqlite://"), clock=clock)
+    context = build_context(Settings(data_dir=tmp_path / "data", db_path=":memory:"), clock=clock)
     yield context
     context.close()
 
@@ -101,14 +102,14 @@ def staff(ctx: AppContext, admin, make_data) -> SimpleNamespace:
 
 @pytest.fixture
 def table_ids(ctx: AppContext) -> list[int]:
-    with ctx.session_factory() as s:
-        return list(s.scalars(select(CafeTable.id).order_by(CafeTable.number)))
+    with ctx.db.read() as conn:
+        return [t.id for t in TableRepository(conn).list_all()]
 
 
 @pytest.fixture
 def menu_ids(ctx: AppContext) -> list[int]:
-    with ctx.session_factory() as s:
-        return list(s.scalars(select(MenuItem.id).order_by(MenuItem.id)))
+    with ctx.db.read() as conn:
+        return sorted(m.id for m in MenuRepository(conn).list_active())
 
 
 @pytest.fixture
@@ -135,22 +136,20 @@ def make_shift(ctx: AppContext, admin, staff, table_ids):
 
 @pytest.fixture
 def insert_order(ctx: AppContext, menu_ids):
-    """Вставляет заказ напрямую в БД (создание заказа официантом — сервис этапа 4)."""
+    """Вставляет заказ напрямую в БД в нужном статусе (минуя правила переходов)."""
 
     def insert(shift: Shift, waiter, table_id: int, status: OrderStatus = OrderStatus.ACCEPTED,
                items: dict[int, int] | None = None) -> int:
         items = items or {menu_ids[0]: 2, menu_ids[1]: 1}
-        with ctx.session_factory.begin() as s:
-            order = Order(
-                shift_id=shift.id, waiter_id=waiter.id, table_id=table_id, guests_count=2,
-                status=status, created_at=ctx.clock.now(), updated_at=ctx.clock.now(),
-                paid_at=ctx.clock.now() if status == OrderStatus.PAID else None,
-            )
+        with ctx.db.transaction() as conn:
+            repo = OrderRepository(conn)
+            order_id = repo.add(shift_id=shift.id, waiter_id=waiter.id, table_id=table_id, guests_count=2,
+                                status=OrderStatus.ACCEPTED, created_at=ctx.clock.now())
+            menu = MenuRepository(conn)
             for menu_id, qty in items.items():
-                price = s.get(MenuItem, menu_id).price_kop
-                order.items.append(OrderItem(menu_item_id=menu_id, quantity=qty, unit_price_kop=price))
-            s.add(order)
-            s.flush()
-            return order.id
+                repo.add_item(order_id, menu_id, qty, menu.get(menu_id).price_kop)
+            paid_at = dt_to_db(ctx.clock.now()) if status == OrderStatus.PAID else None
+            conn.execute("UPDATE orders SET status = ?, paid_at = ? WHERE id = ?", (status.value, paid_at, order_id))
+            return order_id
 
     return insert

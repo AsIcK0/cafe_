@@ -1,11 +1,10 @@
 """Подготовка данных отчётов: о заказах за смену, о выручке, отчёт официанта."""
 from __future__ import annotations
 
+import sqlite3
 from collections.abc import Iterable
 
-from sqlalchemy.orm import Session
-
-from cafe.db import SessionFactory
+from cafe.db import Database
 from cafe.formatting import format_money, order_composition, plural, shift_label
 from cafe.models import Order, OrderStatus, PaymentMethod, Shift, User
 from cafe.reports.data import ReportData, ReportRow, ReportTotal
@@ -57,25 +56,25 @@ def _order_totals(orders: list[Order]) -> list[ReportTotal]:
 
 
 class ReportService:
-    def __init__(self, session_factory: SessionFactory, clock: Clock) -> None:
-        self._sf = session_factory
+    def __init__(self, db: Database, clock: Clock) -> None:
+        self._db = db
         self._clock = clock
 
     # ------------------------------------------------------------------ администратор
 
     def report_shifts(self, actor: User) -> list[Shift]:
         """Смены, по которым можно сформировать отчёт (уже начавшиеся)."""
-        with self._sf() as session:
-            require(session, actor, Action.ADMIN_REPORTS)
+        with self._db.read() as conn:
+            require(conn, actor, Action.ADMIN_REPORTS)
             now = self._clock.now()
-            return [s for s in ShiftRepository(session).list_all() if s.start_at <= now]
+            return [s for s in ShiftRepository(conn).list_all() if s.start_at <= now]
 
     def orders_report(self, actor: User, shift_id: int) -> ReportData:
         """Все заказы, полученные от клиентов за выбранную смену."""
-        with self._sf() as session:
-            admin = require(session, actor, Action.ADMIN_REPORTS)
-            shift = self._shift(session, shift_id)
-            orders = self._sorted(OrderRepository(session).list(shift_id=shift.id))
+        with self._db.read() as conn:
+            admin = require(conn, actor, Action.ADMIN_REPORTS)
+            shift = self._shift(conn, shift_id)
+            orders = self._sorted(OrderRepository(conn).list(shift_id=shift.id))
             return ReportData(
                 title=ORDERS_REPORT_TITLE,
                 shift=shift_label(shift),
@@ -87,12 +86,12 @@ class ReportService:
 
     def revenue_report(self, actor: User) -> ReportData:
         """Оплаченные заказы активной смены с разбивкой на наличный и безналичный расчёт."""
-        with self._sf() as session:
-            admin = require(session, actor, Action.ADMIN_REPORTS)
-            shift = ShiftRepository(session).find_active(self._clock.now())
+        with self._db.read() as conn:
+            admin = require(conn, actor, Action.ADMIN_REPORTS)
+            shift = ShiftRepository(conn).find_active(self._clock.now())
             if shift is None:
                 raise BusinessRuleError("Сейчас нет активной смены — отчёт о выручке сформировать нельзя.")
-            orders = self._sorted(OrderRepository(session).list(shift_id=shift.id, statuses=[OrderStatus.PAID]))
+            orders = self._sorted(OrderRepository(conn).list(shift_id=shift.id, statuses=[OrderStatus.PAID]))
             by_method = {m: [o for o in orders if o.receipt and o.receipt.payment_method == m] for m in PaymentMethod}
             totals: list[ReportTotal] = []
             for method in PaymentMethod:
@@ -118,16 +117,16 @@ class ReportService:
 
     def waiter_shifts(self, actor: User) -> list[Shift]:
         """Начавшиеся смены, в которых работал официант (текущая — первой)."""
-        with self._sf() as session:
-            waiter = require(session, actor, Action.WAITER_REPORT)
-            return ShiftRepository(session).started_for_user(waiter.id, self._clock.now())
+        with self._db.read() as conn:
+            waiter = require(conn, actor, Action.WAITER_REPORT)
+            return ShiftRepository(conn).started_for_user(waiter.id, self._clock.now())
 
     def waiter_report(self, actor: User, shift_id: int) -> ReportData:
         """Заказы, принятые официантом за смену."""
-        with self._sf() as session:
-            waiter = require(session, actor, Action.WAITER_REPORT)
-            shift = self._shift(session, shift_id)
-            orders = self._sorted(OrderRepository(session).list(shift_id=shift.id, waiter_id=waiter.id))
+        with self._db.read() as conn:
+            waiter = require(conn, actor, Action.WAITER_REPORT)
+            shift = self._shift(conn, shift_id)
+            orders = self._sorted(OrderRepository(conn).list(shift_id=shift.id, waiter_id=waiter.id))
             return ReportData(
                 title=WAITER_REPORT_TITLE,
                 shift=shift_label(shift),
@@ -140,8 +139,8 @@ class ReportService:
     # ------------------------------------------------------------------ внутреннее
 
     @staticmethod
-    def _shift(session: Session, shift_id: int) -> Shift:
-        shift = ShiftRepository(session).get(shift_id)
+    def _shift(conn: sqlite3.Connection, shift_id: int) -> Shift:
+        shift = ShiftRepository(conn).get(shift_id)
         if shift is None:
             raise NotFoundError("Смена не найдена.")
         return shift

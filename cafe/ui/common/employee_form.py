@@ -1,209 +1,192 @@
-"""Форма личной карточки сотрудника (используется при первом запуске и в разделе «Сотрудники»)."""
+"""Форма личной карточки сотрудника (первый запуск и раздел «Сотрудники»)."""
 from __future__ import annotations
 
-from datetime import date
-
-from PySide6.QtWidgets import (
-    QCheckBox,
-    QComboBox,
-    QFormLayout,
-    QHBoxLayout,
-    QLabel,
-    QLineEdit,
-    QVBoxLayout,
-    QWidget,
-)
+import tkinter as tk
+from tkinter import ttk
 
 from cafe.models import EmployeeStatus, Role, User
 from cafe.services.employee_service import EmployeeData
 from cafe.services.file_storage import FileKind, FileStorage
 from cafe.ui.common.file_drop_field import FileDropField
-from cafe.ui.common.widgets import OptionalDateEdit, set_error_state
+from cafe.ui.common.widgets import DateEntry
+
+_ROLE_PLACEHOLDER = "— выберите —"
 
 
-class EmployeeForm(QWidget):
+class EmployeeForm(ttk.Frame):
     def __init__(
         self,
+        parent: tk.Misc,
         storage: FileStorage,
         *,
         fixed_role: Role | None = None,
         lock_status: bool = False,
-        parent: QWidget | None = None,
     ) -> None:
         super().__init__(parent)
         self._storage = storage
-        today = date.today()
+        self._roles = list(Role)
+        self._statuses = list(EmployeeStatus)
 
-        self.last_name = QLineEdit()
-        self.first_name = QLineEdit()
-        self.middle_name = QLineEdit()
-        for edit in (self.last_name, self.first_name, self.middle_name):
-            edit.setMaxLength(100)
-        self.no_middle_name = QCheckBox("нет отчества")
-        self.no_middle_name.toggled.connect(self._on_no_middle_name)
-
-        self.birth_date = OptionalDateEdit(default_page=date(today.year - 25, today.month, 1))
-        self.phone = QLineEdit()
-        self.phone.setPlaceholderText("+7 900 123-45-67")
-        self.phone.setMaxLength(20)
-        self.address = QLineEdit()
-        self.address.setMaxLength(255)
-
-        self.role = QComboBox()
-        self.role.addItem("— выберите —", None)
-        for role in Role:
-            self.role.addItem(role.label, role.value)
+        self.last_name = ttk.Entry(self, width=36)
+        self.first_name = ttk.Entry(self, width=36)
+        middle = ttk.Frame(self)
+        self.middle_name = ttk.Entry(middle, width=24)
+        self.no_middle_var = tk.BooleanVar(value=False)
+        self.no_middle_name = ttk.Checkbutton(middle, text="нет отчества", variable=self.no_middle_var,
+                                              command=self._on_no_middle_name)
+        self.middle_name.pack(side="left")
+        self.no_middle_name.pack(side="left", padx=8)
+        self.birth_date = DateEntry(self)
+        self.phone = ttk.Entry(self, width=36)
+        self.address = ttk.Entry(self, width=36)
+        self.role = ttk.Combobox(self, state="readonly", width=33,
+                                 values=[_ROLE_PLACEHOLDER] + [r.label for r in self._roles])
+        self.role.current(0)
         if fixed_role is not None:
-            self.role.setCurrentIndex(self.role.findData(fixed_role.value))
-            self.role.setEnabled(False)
-
-        self.hire_date = OptionalDateEdit()
-        self.login = QLineEdit()
-        self.login.setMaxLength(50)
-        self.login.setPlaceholderText("латинские буквы и цифры")
-        self.password = QLineEdit()
-        self.password.setEchoMode(QLineEdit.EchoMode.Password)
-        self.password_hint = QLabel("не меньше 6 символов")
-        self.password_hint.setStyleSheet("color: #757575; font-size: 11px;")
-
-        self.status = QComboBox()
-        for status in EmployeeStatus:
-            self.status.addItem(status.label, status.value)
+            self.role.current(self._roles.index(fixed_role) + 1)
+            self.role.configure(state="disabled")
+        self.hire_date = DateEntry(self)
+        self.login = ttk.Entry(self, width=36)
+        password_box = ttk.Frame(self)
+        self.password = ttk.Entry(password_box, width=36, show="•")
+        self.password_hint = ttk.Label(password_box, text="не меньше 6 символов", style="Hint.TLabel")
+        self.password.pack(anchor="w")
+        self.password_hint.pack(anchor="w")
+        self.status = ttk.Combobox(self, state="readonly", width=33, values=[s.label for s in self._statuses])
+        self.status.current(0)
         if lock_status:
-            self.status.setEnabled(False)
+            self.status.configure(state="disabled")
 
-        self.photo = FileDropField(FileKind.PHOTO)
-        self.contract = FileDropField(FileKind.CONTRACT)
+        files = ttk.Frame(self)
+        ttk.Label(files, text="Фотография *\n(JPG, PNG, до 10 МБ)").pack(anchor="w")
+        self.photo = FileDropField(files, FileKind.PHOTO)
+        self.photo.pack(anchor="w", pady=(2, 2))
+        self.photo_error = ttk.Label(files, style="Error.TLabel", wraplength=260)
+        self.photo_error.pack(anchor="w")
+        ttk.Label(files, text="Скан трудового договора *\n(PDF, JPG, PNG, до 10 МБ)").pack(anchor="w", pady=(8, 0))
+        self.contract = FileDropField(files, FileKind.CONTRACT)
+        self.contract.pack(anchor="w", pady=(2, 2))
+        self.contract_error = ttk.Label(files, style="Error.TLabel", wraplength=260)
+        self.contract_error.pack(anchor="w")
 
-        middle_row = QHBoxLayout()
-        middle_row.addWidget(self.middle_name, 1)
-        middle_row.addWidget(self.no_middle_name)
-        password_box = QVBoxLayout()
-        password_box.setSpacing(2)
-        password_box.addWidget(self.password)
-        password_box.addWidget(self.password_hint)
-
-        form = QFormLayout()
-        form.addRow("Фамилия *", self.last_name)
-        form.addRow("Имя *", self.first_name)
-        form.addRow("Отчество *", middle_row)
-        form.addRow("Дата рождения *", self.birth_date)
-        form.addRow("Телефон *", self.phone)
-        form.addRow("Адрес *", self.address)
-        form.addRow("Роль *", self.role)
-        form.addRow("Дата приёма *", self.hire_date)
-        form.addRow("Логин *", self.login)
-        form.addRow("Пароль *", password_box)
-        form.addRow("Статус *", self.status)
-
-        files = QVBoxLayout()
-        for caption, field in (
-            ("Фотография *\n(JPG, PNG, до 10 МБ)", self.photo),
-            ("Скан трудового договора *\n(PDF, JPG, PNG, до 10 МБ)", self.contract),
-        ):
-            label = QLabel(caption)
-            label.setWordWrap(True)
-            files.addWidget(label)
-            files.addWidget(field)
-        files.addStretch(1)
-
-        columns = QHBoxLayout()
-        columns.addLayout(form, 3)
-        columns.addSpacing(16)
-        columns.addLayout(files, 2)
-
-        note = QLabel("* — обязательные поля")
-        note.setStyleSheet("color: #757575;")
-        root = QVBoxLayout(self)
-        root.addLayout(columns)
-        root.addWidget(note)
-
-        self._field_widgets: dict[str, QWidget] = {
-            "last_name": self.last_name,
-            "first_name": self.first_name,
-            "middle_name": self.middle_name,
-            "birth_date": self.birth_date,
-            "phone": self.phone,
-            "address": self.address,
-            "role": self.role,
-            "hire_date": self.hire_date,
-            "login": self.login,
-            "password": self.password,
-            "status": self.status,
-            "photo_file": self.photo,
-            "contract_file": self.contract,
+        rows = [
+            ("Фамилия *", self.last_name, "last_name"),
+            ("Имя *", self.first_name, "first_name"),
+            ("Отчество *", middle, "middle_name"),
+            ("Дата рождения *", self.birth_date, "birth_date"),
+            ("Телефон *", self.phone, "phone"),
+            ("Адрес *", self.address, "address"),
+            ("Роль *", self.role, "role"),
+            ("Дата приёма *", self.hire_date, "hire_date"),
+            ("Логин *", self.login, "login"),
+            ("Пароль *", password_box, "password"),
+            ("Статус *", self.status, "status"),
+        ]
+        self._error_labels: dict[str, ttk.Label] = {
+            "photo_file": self.photo_error,
+            "contract_file": self.contract_error,
         }
+        for index, (caption, widget, field) in enumerate(rows):
+            ttk.Label(self, text=caption).grid(row=2 * index, column=0, sticky="nw", padx=(0, 8), pady=(4, 0))
+            widget.grid(row=2 * index, column=1, sticky="w", pady=(4, 0))
+            error = ttk.Label(self, style="Error.TLabel", wraplength=340)
+            error.grid(row=2 * index + 1, column=1, sticky="w")
+            self._error_labels[field] = error
+        files.grid(row=0, column=2, rowspan=2 * len(rows), sticky="n", padx=(24, 0))
+        ttk.Label(self, text="* — обязательные поля", style="Hint.TLabel").grid(
+            row=2 * len(rows), column=0, columnspan=2, sticky="w", pady=(8, 0))
 
     # ---------------------------------------------------------------- данные
 
-    def data(self) -> EmployeeData:
-        role_value = self.role.currentData()
-        status_value = self.status.currentData()
-        return EmployeeData(
-            last_name=self.last_name.text(),
-            first_name=self.first_name.text(),
-            middle_name="" if self.no_middle_name.isChecked() else self.middle_name.text(),
-            no_middle_name=self.no_middle_name.isChecked(),
-            birth_date=self.birth_date.value(),
-            phone=self.phone.text(),
-            address=self.address.text(),
-            role=Role(role_value) if role_value else None,
-            hire_date=self.hire_date.value(),
-            login=self.login.text(),
-            password=self.password.text(),
-            status=EmployeeStatus(status_value) if status_value else None,
+    def data(self) -> tuple[EmployeeData, dict[str, str]]:
+        """Данные формы и ошибки формата (например, дата в неверном формате)."""
+        format_errors: dict[str, str] = {}
+        dates = {}
+        for field, widget, label in (("birth_date", self.birth_date, "Дата рождения"),
+                                     ("hire_date", self.hire_date, "Дата приёма")):
+            try:
+                dates[field] = widget.value()
+            except ValueError:
+                dates[field] = None
+                format_errors[field] = f"{label}: введите дату в формате ДД.ММ.ГГГГ."
+        role_index = self.role.current()
+        no_middle = self.no_middle_var.get()
+        data = EmployeeData(
+            last_name=self.last_name.get(),
+            first_name=self.first_name.get(),
+            middle_name="" if no_middle else self.middle_name.get(),
+            no_middle_name=no_middle,
+            birth_date=dates["birth_date"],
+            phone=self.phone.get(),
+            address=self.address.get(),
+            role=self._roles[role_index - 1] if role_index > 0 else None,
+            hire_date=dates["hire_date"],
+            login=self.login.get(),
+            password=self.password.get(),
+            status=self._statuses[self.status.current()],
             photo_file=self.photo.new_file(),
             contract_file=self.contract.new_file(),
         )
+        return data, format_errors
 
     def load(self, user: User) -> None:
         """Заполняет форму данными существующего сотрудника (режим редактирования)."""
-        self.last_name.setText(user.last_name)
-        self.first_name.setText(user.first_name)
-        self.no_middle_name.setChecked(user.no_middle_name)
-        self.middle_name.setText(user.middle_name or "")
+        for entry, value in ((self.last_name, user.last_name), (self.first_name, user.first_name),
+                             (self.phone, user.phone), (self.address, user.address), (self.login, user.login)):
+            entry.delete(0, "end")
+            entry.insert(0, value)
+        self.no_middle_var.set(user.no_middle_name)
+        self.middle_name.configure(state="normal")
+        self.middle_name.delete(0, "end")
+        self.middle_name.insert(0, user.middle_name or "")
+        self._on_no_middle_name()
         self.birth_date.set_value(user.birth_date)
-        self.phone.setText(user.phone)
-        self.address.setText(user.address)
-        self.role.setCurrentIndex(self.role.findData(user.role.value))
         self.hire_date.set_value(user.hire_date)
-        self.login.setText(user.login)
-        self.password.clear()
-        self.password_hint.setText("оставьте пустым, чтобы не менять")
-        self.status.setCurrentIndex(self.status.findData(user.status.value))
+        if str(self.role.cget("state")) != "disabled":
+            self.role.current(self._roles.index(user.role) + 1)
+        self.password.delete(0, "end")
+        self.password_hint.configure(text="оставьте пустым, чтобы не менять")
+        self.status.current(self._statuses.index(user.status))
         self.photo.set_existing(self._storage.absolute(user.photo_path))
         self.contract.set_existing(self._storage.absolute(user.contract_path))
 
     def set_read_only(self, read_only: bool) -> None:
-        for widget in self._field_widgets.values():
-            if isinstance(widget, FileDropField):
-                widget.add_button.setEnabled(not read_only)
-                widget.setAcceptDrops(not read_only)
-            elif isinstance(widget, QLineEdit):
-                widget.setReadOnly(read_only)
-            else:
-                widget.setEnabled(not read_only)
-        self.no_middle_name.setEnabled(not read_only)
+        state = "disabled" if read_only else "normal"
+        for entry in (self.last_name, self.first_name, self.middle_name, self.phone, self.address, self.login,
+                      self.password):
+            entry.configure(state=state)
+        self.birth_date.set_enabled(not read_only)
+        self.hire_date.set_enabled(not read_only)
+        self.role.configure(state="disabled" if read_only else "readonly")
+        self.no_middle_name.configure(state=state)
+        self.photo.set_read_only(read_only)
+        self.contract.set_read_only(read_only)
 
     # ---------------------------------------------------------------- ошибки
 
     def show_errors(self, field_errors: dict[str, str]) -> None:
         self.clear_errors()
-        first: QWidget | None = None
         for field, message in field_errors.items():
-            widget = self._field_widgets.get(field)
-            if widget is not None:
-                set_error_state(widget, message)
-                first = first or widget
-        if first is not None:
-            first.setFocus()
+            label = self._error_labels.get(field)
+            if label is not None:
+                label.configure(text=message)
+        self.photo.set_error("photo_file" in field_errors)
+        self.contract.set_error("contract_file" in field_errors)
+
+    def error_text(self, field: str) -> str:
+        label = self._error_labels.get(field)
+        return str(label.cget("text")) if label else ""
 
     def clear_errors(self) -> None:
-        for widget in self._field_widgets.values():
-            set_error_state(widget, None)
+        for label in self._error_labels.values():
+            label.configure(text="")
+        self.photo.set_error(False)
+        self.contract.set_error(False)
 
-    def _on_no_middle_name(self, checked: bool) -> None:
-        self.middle_name.setEnabled(not checked)
-        if checked:
-            self.middle_name.clear()
-            set_error_state(self.middle_name, None)
+    def _on_no_middle_name(self) -> None:
+        if self.no_middle_var.get():
+            self.middle_name.delete(0, "end")
+            self.middle_name.configure(state="disabled")
+            self._error_labels["middle_name"].configure(text="")
+        else:
+            self.middle_name.configure(state="normal")

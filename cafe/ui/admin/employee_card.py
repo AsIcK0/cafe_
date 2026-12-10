@@ -1,116 +1,89 @@
 """Личная карточка сотрудника: создание, просмотр, изменение, увольнение."""
 from __future__ import annotations
 
-from PySide6.QtCore import Qt
-from PySide6.QtWidgets import (
-    QDialog,
-    QDialogButtonBox,
-    QLabel,
-    QMessageBox,
-    QPushButton,
-    QScrollArea,
-    QVBoxLayout,
-    QWidget,
-)
+import tkinter as tk
+from tkinter import messagebox, ttk
 
 from cafe.bootstrap import AppContext
 from cafe.formatting import shift_label
 from cafe.models import EmployeeStatus, User
 from cafe.services.errors import ValidationError
+from cafe.ui.common import messages
 from cafe.ui.common.employee_form import EmployeeForm
-from cafe.ui.common.messages import confirm, run_safely, show_error, show_info
+from cafe.ui.common.widgets import Dialog
 
 
-class EmployeeCardDialog(QDialog):
-    def __init__(self, ctx: AppContext, actor: User, user_id: int | None, parent: QWidget | None = None) -> None:
-        super().__init__(parent)
+class EmployeeCardDialog(Dialog):
+    def __init__(self, parent: tk.Misc, ctx: AppContext, actor: User, user_id: int | None) -> None:
+        super().__init__(parent, "Новый сотрудник", size=(900, 720))
         self._ctx = ctx
         self._actor = actor
         self._user: User | None = ctx.employees.get_employee(actor, user_id) if user_id else None
         self.changed = False
 
-        self.form = EmployeeForm(ctx.storage, lock_status=True)
-        banner = QLabel()
-        banner.setWordWrap(True)
-        if self._user is None:
-            self.setWindowTitle("Новый сотрудник")
-            banner.setText("<h3>Новый сотрудник</h3>Заполните все поля карточки, добавьте фотографию и скан договора.")
+        body = ttk.Frame(self, padding=12)
+        body.pack(fill="both", expand=True)
+        self.form = EmployeeForm(body, ctx.storage, lock_status=True)
+        user = self._user
+        read_only = user is not None and user.status == EmployeeStatus.FIRED
+        if user is None:
+            ttk.Label(body, text="Новый сотрудник", style="Title.TLabel").pack(anchor="w")
+            ttk.Label(body, text="Заполните все поля карточки, добавьте фотографию и скан договора.").pack(anchor="w")
         else:
-            user = self._user
-            self.setWindowTitle(f"Карточка сотрудника: {user.full_name}")
+            self.title(f"Карточка сотрудника: {user.full_name}")
+            ttk.Label(body, text=user.full_name, style="Title.TLabel").pack(anchor="w")
             self.form.load(user)
-            banner.setText(f"<h3>{user.full_name}</h3>")
             if user.id == actor.id:
-                self.form.role.setEnabled(False)
-                self.form.role.setToolTip("Собственную роль изменить нельзя.")
-            if user.status == EmployeeStatus.FIRED:
-                banner.setText(f"<h3>{user.full_name}</h3><span style='color:#c62828'>Сотрудник уволен. "
-                               "Карточка доступна только для просмотра.</span>")
+                self.form.role.configure(state="disabled")
+            if read_only:
+                ttk.Label(body, text="Сотрудник уволен. Карточка доступна только для просмотра.",
+                          style="Error.TLabel").pack(anchor="w")
                 self.form.set_read_only(True)
+        self.form.pack(fill="both", expand=True, pady=(8, 0))
 
-        scroll = QScrollArea()
-        scroll.setWidgetResizable(True)
-        scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
-        scroll.setWidget(self.form)
-
-        buttons = QDialogButtonBox()
-        read_only = self._user is not None and self._user.status == EmployeeStatus.FIRED
+        buttons = ttk.Frame(body)
+        buttons.pack(fill="x", pady=(8, 0))
+        ttk.Button(buttons, text="Закрыть", command=self.reject).pack(side="right", padx=3)
         if not read_only:
-            save = buttons.addButton("Сохранить", QDialogButtonBox.ButtonRole.AcceptRole)
-            save.setDefault(True)
-        can_fire = (
-            self._user is not None
-            and self._user.status == EmployeeStatus.ACTIVE
-            and self._user.id != actor.id
-        )
-        if can_fire:
-            fire = QPushButton("Уволить")
-            fire.setStyleSheet("color: #c62828;")
-            fire.clicked.connect(self._fire)
-            buttons.addButton(fire, QDialogButtonBox.ButtonRole.DestructiveRole)
-        buttons.addButton("Закрыть", QDialogButtonBox.ButtonRole.RejectRole)
-        buttons.accepted.connect(self._save)
-        buttons.rejected.connect(self.reject)
+            ttk.Button(buttons, text="Сохранить", command=self.save).pack(side="right", padx=3)
+        self.can_fire = user is not None and user.status == EmployeeStatus.ACTIVE and user.id != actor.id
+        if self.can_fire:
+            ttk.Button(buttons, text="Уволить", command=self.fire).pack(side="left")
 
-        layout = QVBoxLayout(self)
-        layout.addWidget(banner)
-        layout.addWidget(scroll, 1)
-        layout.addWidget(buttons)
-        self.resize(900, 720)
-
-    def _save(self) -> None:
+    def save(self) -> None:
         self.form.clear_errors()
+        data, format_errors = self.form.data()
         try:
+            if format_errors:
+                raise ValidationError.from_fields(format_errors)
             if self._user is None:
-                user = self._ctx.employees.create_employee(self._actor, self.form.data())
+                user = self._ctx.employees.create_employee(self._actor, data)
                 message = f"Сотрудник {user.full_name} добавлен."
             else:
-                user = self._ctx.employees.update_employee(self._actor, self._user.id, self.form.data())
+                self._ctx.employees.update_employee(self._actor, self._user.id, data)
                 message = "Изменения в карточке сохранены."
         except ValidationError as exc:
             self.form.show_errors(exc.field_errors)
-            show_error(self, exc)
+            messages.show_error(self, exc)
             return
         except Exception as exc:  # noqa: BLE001
-            show_error(self, exc)
+            messages.show_error(self, exc)
             return
         self.changed = True
-        show_info(self, message)
+        messages.show_info(self, message)
         self.accept()
 
-    def _fire(self) -> None:
+    def fire(self) -> None:
         assert self._user is not None
         user = self._user
-        if not confirm(
+        if not messages.confirm(
             self,
             f"Уволить сотрудника {user.full_name}?\n\n"
-            "Сотрудник не сможет войти в систему и будет снят с запланированных смен. "
-            "Действие необратимо.",
+            "Сотрудник не сможет войти в систему и будет снят с запланированных смен. Действие необратимо.",
             title="Увольнение",
-            yes_text="Уволить",
         ):
             return
-        result = run_safely(self, self._ctx.employees.fire_employee, self._actor, user.id)
+        result = messages.run_safely(self, self._ctx.employees.fire_employee, self._actor, user.id)
         if result is None:
             return
         self.changed = True
@@ -123,7 +96,7 @@ class EmployeeCardDialog(QDialog):
                 + "\n".join(f"• {w}" for w in result.warnings)
                 + "\n\nОткройте раздел «Смены» и дополните состав."
             )
-            QMessageBox.warning(self, "Увольнение", text)
+            messagebox.showwarning("Увольнение", text, parent=self)
         else:
-            show_info(self, text, title="Увольнение")
+            messages.show_info(self, text, title="Увольнение")
         self.accept()

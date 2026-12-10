@@ -1,262 +1,212 @@
 """Создание и изменение смены: время, состав, закрепление столиков."""
 from __future__ import annotations
 
-from datetime import timedelta
-
-from PySide6.QtCore import QDate, Qt, QTime
-from PySide6.QtWidgets import (
-    QComboBox,
-    QDateEdit,
-    QDialog,
-    QDialogButtonBox,
-    QFormLayout,
-    QGroupBox,
-    QHBoxLayout,
-    QLabel,
-    QListWidget,
-    QListWidgetItem,
-    QTableWidgetItem,
-    QTimeEdit,
-    QVBoxLayout,
-    QWidget,
-)
+import tkinter as tk
+from datetime import date, datetime, time, timedelta
+from tkinter import ttk
 
 from cafe.bootstrap import AppContext
 from cafe.formatting import shift_label, table_label
 from cafe.models import EmployeeStatus, Role, Shift, User
 from cafe.services.errors import ValidationError
-from cafe.services.shift_service import (
-    HORIZON_DAYS,
-    MAX_STAFF,
-    MIN_STAFF,
-    ShiftData,
-    ShiftState,
-    build_shift_times,
-)
-from cafe.ui.common.messages import show_error, show_info
-from cafe.ui.common.tables import make_table
+from cafe.services.shift_service import HORIZON_DAYS, MAX_STAFF, MIN_STAFF, ShiftData, ShiftState, build_shift_times
+from cafe.ui.common import messages
+from cafe.ui.common.widgets import Dialog
 
-_ID = Qt.ItemDataRole.UserRole
+_NOT_ASSIGNED = "— не закреплён —"
+_TIMES = [f"{h:02d}:{m:02d}" for h in range(24) for m in (0, 30)]
 
 
-def _qdate(d) -> QDate:
-    return QDate(d.year, d.month, d.day)
+def parse_time(text: str) -> time:
+    return datetime.strptime(text.strip(), "%H:%M").time()
 
 
-class ShiftDialog(QDialog):
-    def __init__(self, ctx: AppContext, actor: User, shift_id: int | None, parent: QWidget | None = None) -> None:
-        super().__init__(parent)
+class ShiftDialog(Dialog):
+    def __init__(self, parent: tk.Misc, ctx: AppContext, actor: User, shift_id: int | None) -> None:
+        super().__init__(parent, "Новая смена", size=(1000, 660))
         self._ctx = ctx
         self._actor = actor
         self._shift: Shift | None = ctx.shifts.get_shift(actor, shift_id) if shift_id else None
         state = ctx.shifts.state(self._shift) if self._shift else ShiftState.FUTURE
-        self._read_only = state == ShiftState.FINISHED
+        self.read_only = state == ShiftState.FINISHED
         today = ctx.clock.today()
 
-        # ---------------- время
-        self.date_edit = QDateEdit()
-        self.date_edit.setCalendarPopup(True)
-        self.date_edit.setDisplayFormat("dd.MM.yyyy")
-        min_date = today
-        if self._shift is not None:
-            min_date = min(today, self._shift.start_at.date())
-        self.date_edit.setDateRange(_qdate(min_date), _qdate(today + timedelta(days=HORIZON_DAYS)))
-        self.start_time = QTimeEdit()
-        self.end_time = QTimeEdit()
-        for edit in (self.start_time, self.end_time):
-            edit.setDisplayFormat("HH:mm")
-        if self._shift is None:
-            self.date_edit.setDate(_qdate(today))
-            self.start_time.setTime(QTime(9, 0))
-            self.end_time.setTime(QTime(21, 0))
-        else:
-            start, end = self._shift.start_at, self._shift.end_at
-            self.date_edit.setDate(_qdate(start.date()))
-            self.start_time.setTime(QTime(start.hour, start.minute))
-            self.end_time.setTime(QTime(end.hour, end.minute))
-        self.time_hint = QLabel()
-        self.time_hint.setStyleSheet("color: #616161;")
-        for signal in (self.date_edit.dateChanged, self.start_time.timeChanged, self.end_time.timeChanged):
-            signal.connect(self._update_time_hint)
+        body = ttk.Frame(self, padding=10)
+        body.pack(fill="both", expand=True)
+        title = (f"Смена {shift_label(self._shift)} — {state.label.lower()}" if self._shift else "Новая смена")
+        self.title(title)
+        ttk.Label(body, text=title, style="Title.TLabel").pack(anchor="w")
+        if self.read_only:
+            ttk.Label(body, text="Смена завершена и доступна только для просмотра.", style="Hint.TLabel").pack(anchor="w")
+        columns = ttk.Frame(body)
+        columns.pack(fill="both", expand=True, pady=(8, 0))
+        left = ttk.Frame(columns)
+        left.pack(side="left", fill="both", expand=True, padx=(0, 10))
 
-        time_box = QGroupBox("Время смены")
-        time_form = QFormLayout(time_box)
-        time_form.addRow("Дата начала", self.date_edit)
-        time_form.addRow("Начало", self.start_time)
-        time_form.addRow("Окончание", self.end_time)
-        time_form.addRow("", self.time_hint)
+        # ---------------- время
+        time_box = ttk.LabelFrame(left, text="Время смены", padding=8)
+        time_box.pack(fill="x")
+        self._dates: list[date] = [today + timedelta(days=i) for i in range(HORIZON_DAYS + 1)]
+        if self._shift is not None and self._shift.start_at.date() not in self._dates:
+            self._dates.insert(0, self._shift.start_at.date())
+        self.date_combo = ttk.Combobox(time_box, state="readonly", width=14,
+                                       values=[d.strftime("%d.%m.%Y") for d in self._dates])
+        self.start_combo = ttk.Combobox(time_box, values=_TIMES, width=8)
+        self.end_combo = ttk.Combobox(time_box, values=_TIMES, width=8)
+        if self._shift is None:
+            self.date_combo.current(0)
+            self.start_combo.set("09:00")
+            self.end_combo.set("21:00")
+        else:
+            self.date_combo.current(self._dates.index(self._shift.start_at.date()))
+            self.start_combo.set(f"{self._shift.start_at:%H:%M}")
+            self.end_combo.set(f"{self._shift.end_at:%H:%M}")
+        for row, (caption, widget) in enumerate((("Дата начала", self.date_combo), ("Начало", self.start_combo),
+                                                 ("Окончание", self.end_combo))):
+            ttk.Label(time_box, text=caption).grid(row=row, column=0, sticky="w", padx=(0, 8), pady=2)
+            widget.grid(row=row, column=1, sticky="w", pady=2)
+        self.time_hint = ttk.Label(time_box, style="Hint.TLabel")
+        self.time_hint.grid(row=3, column=0, columnspan=2, sticky="w")
+        for combo in (self.date_combo, self.start_combo, self.end_combo):
+            combo.bind("<<ComboboxSelected>>", lambda _e: self._update_time_hint())
+            combo.bind("<KeyRelease>", lambda _e: self._update_time_hint())
 
         # ---------------- состав
+        staff_box = ttk.LabelFrame(
+            left, text=f"Состав смены (от {MIN_STAFF} до {MAX_STAFF}: минимум 1 официант и 1 повар)", padding=8)
+        staff_box.pack(fill="both", expand=True, pady=(8, 0))
         candidates = {u.id: u for u in ctx.shifts.assignable_staff(actor)}
         current_ids: set[int] = set()
         if self._shift is not None:
             for member in self._shift.staff:
                 candidates.setdefault(member.user_id, member.user)  # уволенные из текущего состава
                 current_ids.add(member.user_id)
-        self.waiters_list = QListWidget()
-        self.cooks_list = QListWidget()
-        for user in sorted(candidates.values(), key=lambda u: (u.last_name, u.first_name)):
-            text = user.short_name + (" — уволен" if user.status == EmployeeStatus.FIRED else "")
-            item = QListWidgetItem(text)
-            item.setData(_ID, user.id)
-            item.setFlags(item.flags() | Qt.ItemFlag.ItemIsUserCheckable)
-            item.setCheckState(Qt.CheckState.Checked if user.id in current_ids else Qt.CheckState.Unchecked)
-            (self.waiters_list if user.role == Role.WAITER else self.cooks_list).addItem(item)
-        self.waiters_list.itemChanged.connect(self._staff_changed)
-        self.cooks_list.itemChanged.connect(self._staff_changed)
-        self.staff_counter = QLabel()
-
-        staff_box = QGroupBox(f"Состав смены (от {MIN_STAFF} до {MAX_STAFF}: минимум 1 официант и 1 повар)")
-        lists = QHBoxLayout()
-        for caption, widget in (("Официанты", self.waiters_list), ("Повара", self.cooks_list)):
-            column = QVBoxLayout()
-            column.addWidget(QLabel(f"<b>{caption}</b>"))
-            column.addWidget(widget)
-            lists.addLayout(column)
-        staff_layout = QVBoxLayout(staff_box)
-        staff_layout.addLayout(lists)
-        staff_layout.addWidget(self.staff_counter)
+        self._staff = sorted(candidates.values(), key=lambda u: (u.last_name, u.first_name))
+        self.staff_vars: dict[int, tk.BooleanVar] = {}
+        lists = ttk.Frame(staff_box)
+        lists.pack(fill="both", expand=True)
+        for column, (role, caption) in enumerate(((Role.WAITER, "Официанты"), (Role.COOK, "Повара"))):
+            frame = ttk.Frame(lists)
+            frame.grid(row=0, column=column, sticky="nw", padx=(0, 30))
+            ttk.Label(frame, text=caption, style="Bold.TLabel").pack(anchor="w")
+            for user in (u for u in self._staff if u.role == role):
+                var = tk.BooleanVar(value=user.id in current_ids)
+                text = user.short_name + (" — уволен" if user.status == EmployeeStatus.FIRED else "")
+                ttk.Checkbutton(frame, text=text, variable=var, command=self._staff_changed).pack(anchor="w")
+                self.staff_vars[user.id] = var
+        self.staff_counter = ttk.Label(staff_box)
+        self.staff_counter.pack(anchor="w", pady=(6, 0))
 
         # ---------------- столики
+        tables_box = ttk.LabelFrame(columns, text="Закрепление столиков за официантами", padding=8)
+        tables_box.pack(side="left", fill="both", expand=True)
         self._tables = ctx.orders.list_tables(actor)
-        self._initial_assignments = (
-            {a.table_id: a.waiter_id for a in self._shift.table_assignments} if self._shift else {}
-        )
-        self.assign_table = make_table(["Столик", "Официант"], stretch_column=1)
-        self.assign_table.setRowCount(len(self._tables))
-        self._combos: dict[int, QComboBox] = {}
+        self._initial = {a.table_id: a.waiter_id for a in self._shift.table_assignments} if self._shift else {}
+        self.assign_combos: dict[int, ttk.Combobox] = {}
+        self._combo_waiters: dict[int, list[int | None]] = {}
         for row, table in enumerate(self._tables):
-            self.assign_table.setItem(row, 0, QTableWidgetItem(table_label(table).removeprefix("Столик ")))
-            combo = QComboBox()
-            self._combos[table.id] = combo
-            self.assign_table.setCellWidget(row, 1, combo)
-        tables_box = QGroupBox("Закрепление столиков за официантами")
-        tables_layout = QVBoxLayout(tables_box)
-        tables_layout.addWidget(self.assign_table)
+            ttk.Label(tables_box, text=table_label(table).removeprefix("Столик ")).grid(
+                row=row, column=0, sticky="w", padx=(0, 8), pady=2)
+            combo = ttk.Combobox(tables_box, state="readonly", width=26)
+            combo.grid(row=row, column=1, sticky="w", pady=2)
+            self.assign_combos[table.id] = combo
 
-        # ---------------- кнопки
-        buttons = QDialogButtonBox()
-        if not self._read_only:
-            buttons.addButton("Сохранить", QDialogButtonBox.ButtonRole.AcceptRole)
-        buttons.addButton("Закрыть" if self._read_only else "Отмена", QDialogButtonBox.ButtonRole.RejectRole)
-        buttons.accepted.connect(self._save)
-        buttons.rejected.connect(self.reject)
+        buttons = ttk.Frame(body)
+        buttons.pack(fill="x", pady=(10, 0))
+        ttk.Button(buttons, text="Закрыть" if self.read_only else "Отмена", command=self.reject).pack(side="right")
+        if not self.read_only:
+            ttk.Button(buttons, text="Сохранить", command=self.save).pack(side="right", padx=6)
 
-        left = QVBoxLayout()
-        left.addWidget(time_box)
-        left.addWidget(staff_box, 1)
-        columns = QHBoxLayout()
-        columns.addLayout(left, 1)
-        columns.addWidget(tables_box, 1)
-
-        layout = QVBoxLayout(self)
-        if self._shift is not None:
-            title = f"Смена {shift_label(self._shift)} — {state.label.lower()}"
-        else:
-            title = "Новая смена"
-        layout.addWidget(QLabel(f"<h3>{title}</h3>"))
-        if self._read_only:
-            layout.addWidget(QLabel("Смена завершена и доступна только для просмотра."))
-        layout.addLayout(columns, 1)
-        layout.addWidget(buttons)
-
-        self.setWindowTitle(title)
-        self.resize(980, 640)
         self._rebuild_combos(initial=True)
         self._update_counter()
         self._update_time_hint()
-        if self._read_only:
-            for widget in (self.date_edit, self.start_time, self.end_time,
-                           self.waiters_list, self.cooks_list, self.assign_table):
-                widget.setEnabled(False)
+        if self.read_only:
+            for widget in (self.date_combo, self.start_combo, self.end_combo, *self.assign_combos.values()):
+                widget.configure(state="disabled")
 
     # ---------------------------------------------------------------- данные
 
-    def _checked_ids(self, widget: QListWidget) -> list[int]:
-        return [
-            widget.item(i).data(_ID)
-            for i in range(widget.count())
-            if widget.item(i).checkState() == Qt.CheckState.Checked
-        ]
+    def selected_ids(self, role: Role | None = None) -> list[int]:
+        return [u.id for u in self._staff if self.staff_vars[u.id].get() and (role is None or u.role == role)]
 
-    def _waiter_names(self) -> list[tuple[int, str]]:
-        result = []
-        for i in range(self.waiters_list.count()):
-            item = self.waiters_list.item(i)
-            if item.checkState() == Qt.CheckState.Checked:
-                result.append((item.data(_ID), item.text()))
-        return result
+    def times(self) -> tuple[datetime, datetime]:
+        day = self._dates[self.date_combo.current()]
+        return build_shift_times(day, parse_time(self.start_combo.get()), parse_time(self.end_combo.get()))
 
     def data(self) -> ShiftData:
-        start_at, end_at = build_shift_times(
-            self.date_edit.date().toPython(), self.start_time.time().toPython(), self.end_time.time().toPython()
-        )
-        assignments = {
-            table_id: combo.currentData()
-            for table_id, combo in self._combos.items()
-            if combo.currentData() is not None
-        }
-        return ShiftData(
-            start_at=start_at,
-            end_at=end_at,
-            staff_ids=self._checked_ids(self.waiters_list) + self._checked_ids(self.cooks_list),
-            assignments=assignments,
-        )
+        start_at, end_at = self.times()
+        assignments = {}
+        for table_id, combo in self.assign_combos.items():
+            waiter_id = self._combo_waiters[table_id][combo.current()] if combo.current() >= 0 else None
+            if waiter_id is not None:
+                assignments[table_id] = waiter_id
+        waiters = self.selected_ids(Role.WAITER)
+        cooks = self.selected_ids(Role.COOK)
+        return ShiftData(start_at=start_at, end_at=end_at, staff_ids=waiters + cooks, assignments=assignments)
+
+    def assign(self, table_id: int, waiter_id: int | None) -> None:
+        combo = self.assign_combos[table_id]
+        combo.current(self._combo_waiters[table_id].index(waiter_id))
 
     # ---------------------------------------------------------------- реакция на изменения
 
-    def _staff_changed(self, _item: QListWidgetItem) -> None:
+    def _staff_changed(self) -> None:
         self._rebuild_combos()
         self._update_counter()
 
     def _rebuild_combos(self, initial: bool = False) -> None:
-        waiters = self._waiter_names()
-        waiter_ids = {w for w, _ in waiters}
-        for table_id, combo in self._combos.items():
-            current = self._initial_assignments.get(table_id) if initial else combo.currentData()
-            combo.blockSignals(True)
-            combo.clear()
-            combo.addItem("— не закреплён —", None)
-            for waiter_id, name in waiters:
-                combo.addItem(name, waiter_id)
-            combo.setCurrentIndex(combo.findData(current) if current in waiter_ids else 0)
-            combo.blockSignals(False)
+        waiters = [u for u in self._staff if u.role == Role.WAITER and self.staff_vars[u.id].get()]
+        for table_id, combo in self.assign_combos.items():
+            if initial:
+                current = self._initial.get(table_id)
+            else:
+                old = self._combo_waiters.get(table_id, [None])
+                current = old[combo.current()] if 0 <= combo.current() < len(old) else None
+            options: list[int | None] = [None] + [w.id for w in waiters]
+            self._combo_waiters[table_id] = options
+            combo.configure(values=[_NOT_ASSIGNED] + [w.short_name for w in waiters])
+            combo.current(options.index(current) if current in options else 0)
 
     def _update_counter(self) -> None:
-        w = len(self._checked_ids(self.waiters_list))
-        c = len(self._checked_ids(self.cooks_list))
+        w = len(self.selected_ids(Role.WAITER))
+        c = len(self.selected_ids(Role.COOK))
         n = w + c
         ok = MIN_STAFF <= n <= MAX_STAFF and w >= 1 and c >= 1
-        color = "#2e7d32" if ok else "#c62828"
-        self.staff_counter.setText(
-            f"<span style='color:{color}'>Выбрано: {n} (официантов: {w}, поваров: {c})</span>"
-        )
+        self.staff_counter.configure(text=f"Выбрано: {n} (официантов: {w}, поваров: {c})",
+                                     style="Ok.TLabel" if ok else "Error.TLabel")
 
     def _update_time_hint(self) -> None:
-        start_at, end_at = build_shift_times(
-            self.date_edit.date().toPython(), self.start_time.time().toPython(), self.end_time.time().toPython()
-        )
+        try:
+            start_at, end_at = self.times()
+        except ValueError:
+            self.time_hint.configure(text="Время вводится в формате ЧЧ:ММ, например 09:00.")
+            return
         hours = (end_at - start_at).total_seconds() / 3600
         text = f"Длительность: {hours:g} ч."
         if end_at.date() != start_at.date():
             text += f" Окончание на следующий день: {end_at:%d.%m.%Y %H:%M}."
-        self.time_hint.setText(text)
+        self.time_hint.configure(text=text)
 
     # ---------------------------------------------------------------- сохранение
 
-    def _save(self) -> None:
+    def save(self) -> None:
+        try:
+            data = self.data()
+        except ValueError:
+            messages.show_error(self, "Время начала и окончания вводится в формате ЧЧ:ММ, например 09:00.")
+            return
         try:
             if self._shift is None:
-                self._ctx.shifts.create_shift(self._actor, self.data())
+                self._ctx.shifts.create_shift(self._actor, data)
                 message = "Смена создана."
             else:
-                self._ctx.shifts.update_shift(self._actor, self._shift.id, self.data())
+                self._ctx.shifts.update_shift(self._actor, self._shift.id, data)
                 message = "Изменения смены сохранены."
         except ValidationError as exc:
-            show_error(self, exc)
+            messages.show_error(self, exc)
             return
         except Exception as exc:  # noqa: BLE001
-            show_error(self, exc)
+            messages.show_error(self, exc)
             return
-        show_info(self, message)
+        messages.show_info(self, message)
         self.accept()

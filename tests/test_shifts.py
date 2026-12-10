@@ -4,9 +4,8 @@ from __future__ import annotations
 from datetime import datetime, time, timedelta
 
 import pytest
-from sqlalchemy.exc import IntegrityError
+from sqlite3 import IntegrityError
 
-from cafe.models import TableAssignment
 from cafe.services.errors import BusinessRuleError, PermissionDenied, ValidationError
 from cafe.services.shift_service import ShiftData, ShiftState, build_shift_times
 
@@ -135,8 +134,9 @@ def test_table_cannot_be_assigned_to_cook(make_shift, staff, table_ids):
 def test_one_table_one_waiter_in_db(ctx, make_shift, staff, table_ids):
     shift = make_shift()
     with pytest.raises(IntegrityError):
-        with ctx.session_factory.begin() as s:
-            s.add(TableAssignment(shift_id=shift.id, table_id=table_ids[0], waiter_id=staff.waiters[1].id))
+        with ctx.db.transaction() as conn:
+            conn.execute("INSERT INTO table_assignments (shift_id, table_id, waiter_id) VALUES (?, ?, ?)",
+                         (shift.id, table_ids[0], staff.waiters[1].id))
 
 
 def test_assignments_saved(make_shift, staff, table_ids):

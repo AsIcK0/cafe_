@@ -1,32 +1,19 @@
 """Редактор заказа: столик, количество клиентов, позиции меню."""
 from __future__ import annotations
 
+import tkinter as tk
 from dataclasses import dataclass
-
-from PySide6.QtCore import Qt, Signal
-from PySide6.QtWidgets import (
-    QComboBox,
-    QDialog,
-    QDialogButtonBox,
-    QFormLayout,
-    QHBoxLayout,
-    QLabel,
-    QPushButton,
-    QSpinBox,
-    QTableWidget,
-    QTableWidgetItem,
-    QVBoxLayout,
-    QWidget,
-)
+from tkinter import ttk
 
 from cafe.bootstrap import AppContext
 from cafe.formatting import format_money, order_number, table_label
 from cafe.models import CafeTable, MenuItem, Order, User
 from cafe.services.errors import ValidationError
 from cafe.services.order_service import MAX_GUESTS, MAX_QUANTITY, OrderData, OrderLine
-from cafe.ui.common.messages import show_error, show_info
-from cafe.ui.common.tables import make_table
-from cafe.ui.common.widgets import set_error_state
+from cafe.ui.common import messages
+from cafe.ui.common.widgets import Dialog, Row, Table, button_row
+
+_TABLE_PLACEHOLDER = "— выберите столик —"
 
 
 @dataclass
@@ -37,83 +24,88 @@ class _Line:
     quantity: int
 
 
-class OrderEditorWidget(QWidget):
-    changed = Signal()
-
-    def __init__(self, tables: list[CafeTable], menu: list[MenuItem], parent: QWidget | None = None) -> None:
+class OrderEditorWidget(ttk.Frame):
+    def __init__(self, parent: tk.Misc, tables: list[CafeTable], menu: list[MenuItem]) -> None:
         super().__init__(parent)
-        self._menu = {m.id: m for m in menu}
+        self._tables: list[CafeTable] = []
+        self._menu = menu
         self._lines: list[_Line] = []
 
-        self.table_combo = QComboBox()
+        form = ttk.Frame(self)
+        ttk.Label(form, text="Столик *").grid(row=0, column=0, sticky="w", padx=(0, 8))
+        self.table_combo = ttk.Combobox(form, state="readonly", width=32)
+        self.table_combo.grid(row=0, column=1, sticky="w")
+        ttk.Label(form, text="Количество клиентов *").grid(row=1, column=0, sticky="w", padx=(0, 8), pady=4)
+        self.guests = ttk.Spinbox(form, from_=1, to=MAX_GUESTS, width=6)
+        self.guests.set(1)
+        self.guests.grid(row=1, column=1, sticky="w", pady=4)
+        self.error_label = ttk.Label(form, style="Error.TLabel", wraplength=600)
+        self.error_label.grid(row=2, column=0, columnspan=2, sticky="w")
+        form.pack(fill="x")
         self.set_tables(tables)
-        self.guests = QSpinBox()
-        self.guests.setRange(1, MAX_GUESTS)
 
-        self.menu_combo = QComboBox()
-        self.menu_combo.setMaxVisibleItems(20)
-        category = None
-        for item in menu:
-            if item.category != category:
-                if category is not None:
-                    self.menu_combo.insertSeparator(self.menu_combo.count())
-                category = item.category
-            self.menu_combo.addItem(f"{item.category} · {item.name} — {format_money(item.price_kop)}", item.id)
-        self.qty = QSpinBox()
-        self.qty.setRange(1, MAX_QUANTITY)
-        self.add_button = QPushButton("Добавить в заказ")
-        self.add_button.clicked.connect(self._add_current)
+        ttk.Label(self, text="Позиции заказа *", style="Bold.TLabel").pack(anchor="w", pady=(8, 2))
+        add_row = ttk.Frame(self)
+        self.menu_combo = ttk.Combobox(
+            add_row, state="readonly", width=56, height=20,
+            values=[f"{m.category} · {m.name} — {format_money(m.price_kop)}" for m in menu],
+        )
+        if menu:
+            self.menu_combo.current(0)
+        self.qty = ttk.Spinbox(add_row, from_=1, to=MAX_QUANTITY, width=5)
+        self.qty.set(1)
+        self.add_button = ttk.Button(add_row, text="Добавить в заказ", command=self.add_current)
+        self.menu_combo.pack(side="left", fill="x", expand=True)
+        ttk.Label(add_row, text="Кол-во:").pack(side="left", padx=(8, 2))
+        self.qty.pack(side="left")
+        self.add_button.pack(side="left", padx=(8, 0))
+        add_row.pack(fill="x")
 
-        add_row = QHBoxLayout()
-        add_row.addWidget(self.menu_combo, 1)
-        add_row.addWidget(QLabel("Кол-во:"))
-        add_row.addWidget(self.qty)
-        add_row.addWidget(self.add_button)
-
-        self.items_table = make_table(["Блюдо", "Цена", "Кол-во", "Сумма", ""], stretch_column=0)
-        self.items_table.setSelectionMode(QTableWidget.SelectionMode.NoSelection)
-        self.total_label = QLabel()
-        self.total_label.setAlignment(Qt.AlignmentFlag.AlignRight)
-
-        form = QFormLayout()
-        form.addRow("Столик *", self.table_combo)
-        form.addRow("Количество клиентов *", self.guests)
-
-        layout = QVBoxLayout(self)
-        layout.addLayout(form)
-        layout.addWidget(QLabel("Позиции заказа *"))
-        layout.addLayout(add_row)
-        layout.addWidget(self.items_table, 1)
-        layout.addWidget(self.total_label)
+        self.items = Table(self, [("Блюдо", 300), ("Цена", 90, "e"), ("Кол-во", 60, "center"), ("Сумма", 100, "e")],
+                           stretch=0, height=8)
+        self.items.pack(fill="both", expand=True, pady=4)
+        line_buttons = button_row(self, [("−1", lambda: self.change_quantity(-1)),
+                                         ("+1", lambda: self.change_quantity(1)),
+                                         ("Удалить позицию", self.remove_selected)], side="left")
+        line_buttons.pack(anchor="w")
+        self.total_label = ttk.Label(self, style="Bold.TLabel")
+        self.total_label.pack(anchor="e", pady=(4, 0))
         self._refresh_items()
 
     # ---------------------------------------------------------------- API
 
     def set_tables(self, tables: list[CafeTable]) -> None:
-        current = self.table_combo.currentData()
-        self.table_combo.clear()
-        self.table_combo.addItem("— выберите столик —", None)
-        for table in tables:
-            self.table_combo.addItem(table_label(table), table.id)
-        index = self.table_combo.findData(current)
-        self.table_combo.setCurrentIndex(max(index, 0))
+        current = self.table_id()
+        self._tables = list(tables)
+        self.table_combo.configure(values=[_TABLE_PLACEHOLDER] + [table_label(t) for t in self._tables])
+        ids = [t.id for t in self._tables]
+        self.table_combo.current(ids.index(current) + 1 if current in ids else 0)
+
+    def select_table(self, table_id: int) -> None:
+        ids = [t.id for t in self._tables]
+        if table_id in ids:
+            self.table_combo.current(ids.index(table_id) + 1)
+
+    def table_id(self) -> int | None:
+        index = self.table_combo.current()
+        return self._tables[index - 1].id if index > 0 else None
 
     def load_order(self, order: Order) -> None:
-        index = self.table_combo.findData(order.table_id)
-        if index < 0:  # столик может быть не из списка (например, закреплён за другим)
-            self.table_combo.addItem(table_label(order.table), order.table_id)
-            index = self.table_combo.count() - 1
-        self.table_combo.setCurrentIndex(index)
-        self.guests.setValue(order.guests_count)
-        self._lines = [
-            _Line(i.menu_item_id, i.menu_item.name, i.unit_price_kop, i.quantity) for i in order.items
-        ]
+        if order.table_id not in [t.id for t in self._tables]:
+            self.set_tables(self._tables + [order.table])
+        self.select_table(order.table_id)
+        self.guests.set(order.guests_count)
+        self._lines = [_Line(i.menu_item_id, i.menu_item.name, i.unit_price_kop, i.quantity) for i in order.items]
         self._refresh_items()
 
     def data(self) -> OrderData:
+        try:
+            guests = int(self.guests.get())
+        except ValueError:
+            guests = 0
         return OrderData(
-            table_id=self.table_combo.currentData(),
-            guests_count=self.guests.value(),
+            table_id=self.table_id(),
+            guests_count=guests,
             items=[OrderLine(line.menu_item_id, line.quantity) for line in self._lines],
         )
 
@@ -121,103 +113,83 @@ class OrderEditorWidget(QWidget):
         return sum(line.price_kop * line.quantity for line in self._lines)
 
     def show_errors(self, field_errors: dict[str, str]) -> None:
-        set_error_state(self.table_combo, field_errors.get("table"))
-        set_error_state(self.guests, field_errors.get("guests"))
-        item_errors = [m for k, m in field_errors.items() if k == "items" or k.startswith("item_")]
-        set_error_state(self.items_table, "\n".join(item_errors) or None)
+        self.error_label.configure(text="\n".join(field_errors.values()))
 
-    # ---------------------------------------------------------------- внутреннее
+    # ---------------------------------------------------------------- позиции
 
-    def _add_current(self) -> None:
-        menu_item_id = self.menu_combo.currentData()
-        if menu_item_id is None:
+    def add_current(self) -> None:
+        index = self.menu_combo.current()
+        if index < 0:
             return
-        qty = self.qty.value()
+        item = self._menu[index]
+        try:
+            qty = max(1, min(int(self.qty.get()), MAX_QUANTITY))
+        except ValueError:
+            qty = 1
         for line in self._lines:
-            if line.menu_item_id == menu_item_id:
+            if line.menu_item_id == item.id:
                 line.quantity = min(line.quantity + qty, MAX_QUANTITY)
                 break
         else:
-            item = self._menu[menu_item_id]
             self._lines.append(_Line(item.id, item.name, item.price_kop, qty))
-        self.qty.setValue(1)
-        set_error_state(self.items_table, None)
+        self.qty.set(1)
+        self._refresh_items(select=item.id)
+
+    def change_quantity(self, delta: int) -> None:
+        selected = self.items.selected_id()
+        for line in self._lines:
+            if line.menu_item_id == selected:
+                line.quantity = max(1, min(line.quantity + delta, MAX_QUANTITY))
+        self._refresh_items(select=selected)
+
+    def remove_selected(self) -> None:
+        selected = self.items.selected_id()
+        self._lines = [line for line in self._lines if line.menu_item_id != selected]
         self._refresh_items()
 
-    def _remove(self, menu_item_id: int) -> None:
-        self._lines = [line for line in self._lines if line.menu_item_id != menu_item_id]
-        self._refresh_items()
-
-    def _set_quantity(self, menu_item_id: int, qty: int) -> None:
-        for row, line in enumerate(self._lines):
-            if line.menu_item_id == menu_item_id:
-                line.quantity = qty
-                self.items_table.item(row, 3).setText(format_money(line.price_kop * qty))
-        self._update_total()
-
-    def _refresh_items(self) -> None:
-        table = self.items_table
-        table.setRowCount(0)  # удаляет прежние виджеты в ячейках
-        table.setRowCount(len(self._lines))
-        for row, line in enumerate(self._lines):
-            table.setItem(row, 0, QTableWidgetItem(line.name))
-            table.setItem(row, 1, QTableWidgetItem(format_money(line.price_kop)))
-            spin = QSpinBox()
-            spin.setRange(1, MAX_QUANTITY)
-            spin.setValue(line.quantity)
-            spin.valueChanged.connect(lambda v, mid=line.menu_item_id: self._set_quantity(mid, v))
-            table.setCellWidget(row, 2, spin)
-            table.setItem(row, 3, QTableWidgetItem(format_money(line.price_kop * line.quantity)))
-            remove = QPushButton("Удалить")
-            remove.clicked.connect(lambda _=False, mid=line.menu_item_id: self._remove(mid))
-            table.setCellWidget(row, 4, remove)
-        self._update_total()
-
-    def _update_total(self) -> None:
-        self.total_label.setText(f"<b>Итого: {format_money(self.total_kop())}</b>")
-        self.changed.emit()
+    def _refresh_items(self, select: int | None = None) -> None:
+        self.items.fill([
+            Row(line.menu_item_id, [line.name, format_money(line.price_kop), line.quantity,
+                                    format_money(line.price_kop * line.quantity)])
+            for line in self._lines
+        ])
+        if select is not None:
+            ids = [line.menu_item_id for line in self._lines]
+            if select in ids:
+                self.items.select_index(ids.index(select))
+        self.total_label.configure(text=f"Итого: {format_money(self.total_kop())}")
 
 
-class OrderEditDialog(QDialog):
+class OrderEditDialog(Dialog):
     """Редактирование неоплаченного заказа администратором."""
 
-    def __init__(self, ctx: AppContext, actor: User, order: Order, parent: QWidget | None = None) -> None:
-        super().__init__(parent)
+    def __init__(self, parent: tk.Misc, ctx: AppContext, actor: User, order: Order) -> None:
+        super().__init__(parent, f"Редактирование заказа {order_number(order)}", size=(760, 600))
         self._ctx = ctx
         self._actor = actor
         self._order_id = order.id
-        self.setWindowTitle(f"Редактирование заказа {order_number(order)}")
-
-        self.editor = OrderEditorWidget(ctx.orders.list_tables(actor), ctx.orders.list_menu(actor))
+        body = ttk.Frame(self, padding=10)
+        body.pack(fill="both", expand=True)
+        self.editor = OrderEditorWidget(body, ctx.orders.list_tables(actor), ctx.orders.list_menu(actor))
         self.editor.load_order(order)
-        note = QLabel("При изменении состава блюд статус заказа вернётся в «Принят».")
-        note.setStyleSheet("color: #757575;")
+        self.editor.pack(fill="both", expand=True)
+        ttk.Label(body, text="При изменении состава блюд статус заказа вернётся в «Принят».",
+                  style="Hint.TLabel").pack(anchor="w", pady=(6, 0))
+        button_row(body, [("Сохранить", self.save), ("Отмена", self.reject)]).pack(anchor="e", pady=(8, 0))
 
-        buttons = QDialogButtonBox()
-        buttons.addButton("Сохранить", QDialogButtonBox.ButtonRole.AcceptRole)
-        buttons.addButton("Отмена", QDialogButtonBox.ButtonRole.RejectRole)
-        buttons.accepted.connect(self._save)
-        buttons.rejected.connect(self.reject)
-
-        layout = QVBoxLayout(self)
-        layout.addWidget(self.editor, 1)
-        layout.addWidget(note)
-        layout.addWidget(buttons)
-        self.resize(760, 560)
-
-    def _save(self) -> None:
+    def save(self) -> None:
         self.editor.show_errors({})
         try:
             result = self._ctx.orders.update_order(self._actor, self._order_id, self.editor.data())
         except ValidationError as exc:
             self.editor.show_errors(exc.field_errors)
-            show_error(self, exc)
+            messages.show_error(self, exc)
             return
         except Exception as exc:  # noqa: BLE001
-            show_error(self, exc)
+            messages.show_error(self, exc)
             return
         if result.status_reset:
-            show_info(self, "Заказ сохранён. Состав блюд изменён — статус возвращён в «Принят».")
+            messages.show_info(self, "Заказ сохранён. Состав блюд изменён — статус возвращён в «Принят».")
         else:
-            show_info(self, "Заказ сохранён.")
+            messages.show_info(self, "Заказ сохранён.")
         self.accept()

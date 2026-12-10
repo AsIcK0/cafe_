@@ -1,64 +1,49 @@
-"""Окно входа по логину и паролю."""
+"""Экран входа по логину и паролю."""
 from __future__ import annotations
 
-from PySide6.QtCore import Qt, Signal
-from PySide6.QtWidgets import QFormLayout, QLabel, QLineEdit, QPushButton, QVBoxLayout, QWidget
+import tkinter as tk
+from collections.abc import Callable
+from tkinter import ttk
 
-from cafe import APP_NAME
 from cafe.bootstrap import AppContext
+from cafe.models import User
 from cafe.services.errors import ServiceError
-from cafe.ui.common.messages import show_error
+from cafe.ui.common import messages
 
 
-class LoginWindow(QWidget):
-    loggedIn = Signal(object)  # User
-
-    def __init__(self, ctx: AppContext, parent: QWidget | None = None) -> None:
-        super().__init__(parent)
+class LoginFrame(ttk.Frame):
+    def __init__(self, parent: tk.Misc, ctx: AppContext, on_login: Callable[[User], None]) -> None:
+        super().__init__(parent, padding=(32, 20))
         self._ctx = ctx
-        self.setWindowTitle(f"{APP_NAME} — вход")
+        self._on_login = on_login
 
-        title = QLabel("<h2>Кафе</h2>Вход в систему")
-        title.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        ttk.Label(self, text="Кафе", style="Title.TLabel").grid(row=0, column=0, columnspan=2)
+        ttk.Label(self, text="Вход в систему").grid(row=1, column=0, columnspan=2, pady=(0, 12))
+        ttk.Label(self, text="Логин").grid(row=2, column=0, sticky="w", padx=(0, 8))
+        self.login_entry = ttk.Entry(self, width=28)
+        self.login_entry.grid(row=2, column=1, pady=3)
+        ttk.Label(self, text="Пароль").grid(row=3, column=0, sticky="w", padx=(0, 8))
+        self.password_entry = ttk.Entry(self, width=28, show="•")
+        self.password_entry.grid(row=3, column=1, pady=3)
+        self.error_label = ttk.Label(self, style="Error.TLabel", wraplength=300)
+        self.error_label.grid(row=4, column=0, columnspan=2, pady=(4, 4))
+        self.login_button = ttk.Button(self, text="Войти", command=self.submit)
+        self.login_button.grid(row=5, column=0, columnspan=2, sticky="ew")
 
-        self.login_edit = QLineEdit()
-        self.login_edit.setPlaceholderText("логин")
-        self.password_edit = QLineEdit()
-        self.password_edit.setPlaceholderText("пароль")
-        self.password_edit.setEchoMode(QLineEdit.EchoMode.Password)
-        self.error_label = QLabel()
-        self.error_label.setStyleSheet("color: #c62828;")
-        self.error_label.setWordWrap(True)
-        self.login_button = QPushButton("Войти")
-        self.login_button.setDefault(True)
-
-        self.login_edit.returnPressed.connect(self.password_edit.setFocus)
-        self.password_edit.returnPressed.connect(self.submit)
-        self.login_button.clicked.connect(self.submit)
-
-        form = QFormLayout()
-        form.addRow("Логин", self.login_edit)
-        form.addRow("Пароль", self.password_edit)
-
-        layout = QVBoxLayout(self)
-        layout.setContentsMargins(32, 24, 32, 24)
-        layout.addWidget(title)
-        layout.addSpacing(8)
-        layout.addLayout(form)
-        layout.addWidget(self.error_label)
-        layout.addWidget(self.login_button)
-        self.setFixedWidth(360)
+        self.login_entry.bind("<Return>", lambda _e: self.password_entry.focus_set())
+        self.password_entry.bind("<Return>", lambda _e: self.submit())
+        self.after(50, self.login_entry.focus_set)
 
     def submit(self) -> None:
-        self.error_label.clear()
+        self.error_label.configure(text="")
         try:
-            user = self._ctx.auth.login(self.login_edit.text(), self.password_edit.text())
+            user = self._ctx.auth.login(self.login_entry.get(), self.password_entry.get())
         except ServiceError as exc:
-            self.error_label.setText(exc.message)
-            self.password_edit.clear()
-            self.password_edit.setFocus()
+            self.error_label.configure(text=exc.message)
+            self.password_entry.delete(0, "end")
+            self.password_entry.focus_set()
             return
         except Exception as exc:  # noqa: BLE001
-            show_error(self, exc)
+            messages.show_error(self, exc)
             return
-        self.loggedIn.emit(user)
+        self._on_login(user)

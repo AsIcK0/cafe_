@@ -1,140 +1,120 @@
-"""Точка входа интерфейса: запуск, вход, переключение окон ролей."""
+"""Точка входа интерфейса: запуск, вход, переключение экранов ролей."""
 from __future__ import annotations
 
 import logging
 import sys
-
-from PySide6.QtCore import QLibraryInfo, QLocale, QObject, QTranslator
-from PySide6.QtWidgets import QApplication, QDialog, QMessageBox
+import tkinter as tk
+from tkinter import messagebox
 
 from cafe import APP_NAME
 from cafe.bootstrap import AppContext, build_context
 from cafe.config import load_settings
 from cafe.logging_setup import setup_logging
 from cafe.models import Role, User
-from cafe.ui.admin.main_window import AdminMainWindow
+from cafe.ui.admin.main_window import AdminFrame
 from cafe.ui.common.messages import UNEXPECTED_ERROR_TEXT
-from cafe.ui.cook.main_window import CookMainWindow
+from cafe.ui.common.widgets import center, scaled, setup_style
+from cafe.ui.cook.main_window import CookFrame
 from cafe.ui.first_admin_wizard import FirstAdminDialog
-from cafe.ui.login_window import LoginWindow
-from cafe.ui.role_window import RoleWindow
-from cafe.ui.waiter.main_window import WaiterMainWindow
+from cafe.ui.login_window import LoginFrame
+from cafe.ui.role_window import RoleFrame
+from cafe.ui.waiter.main_window import WaiterFrame
 
 log = logging.getLogger(__name__)
 
-APP_STYLE = """
-QLineEdit[error="true"], QComboBox[error="true"], QDateEdit[error="true"],
-QSpinBox[error="true"], QTableWidget[error="true"] {
-    border: 1px solid #c62828; background: #ffebee;
-}
-"""
-
-ROLE_WINDOWS: dict[Role, type[RoleWindow]] = {
-    Role.ADMIN: AdminMainWindow,
-    Role.WAITER: WaiterMainWindow,
-    Role.COOK: CookMainWindow,
+ROLE_FRAMES: dict[Role, type[RoleFrame]] = {
+    Role.ADMIN: AdminFrame,
+    Role.WAITER: WaiterFrame,
+    Role.COOK: CookFrame,
 }
 
 
-class AppController(QObject):
-    """Управляет сменой окон: вход → окно роли → выход → вход."""
+class AppController:
+    """Управляет сменой экранов в главном окне: вход → экран роли → выход → вход."""
 
-    def __init__(self, ctx: AppContext) -> None:
-        super().__init__()
+    def __init__(self, root: tk.Tk, ctx: AppContext) -> None:
+        self.root = root
         self.ctx = ctx
-        self.login_window: LoginWindow | None = None
-        self.role_window: RoleWindow | None = None
+        self.current: tk.Widget | None = None
 
     def start(self) -> bool:
         """Возвращает False, если пользователь отказался создавать первого администратора."""
         if self.ctx.auth.needs_first_admin():
-            dialog = FirstAdminDialog(self.ctx)
-            if dialog.exec() != QDialog.DialogCode.Accepted:
+            if not FirstAdminDialog(self.root, self.ctx).show():
                 return False
         self.show_login()
+        self.root.deiconify()
         return True
 
+    def _set_screen(self, widget: tk.Widget, title: str, size: tuple[int, int]) -> None:
+        if self.current is not None:
+            self.current.destroy()
+        self.current = widget
+        widget.pack(fill="both", expand=True)
+        self.root.title(f"{APP_NAME} — {title}")
+        center(self.root, scaled(self.root, size[0]), scaled(self.root, size[1]))
+
     def show_login(self) -> None:
-        self.login_window = LoginWindow(self.ctx)
-        self.login_window.loggedIn.connect(self.on_logged_in)
-        self.login_window.show()
+        self._set_screen(LoginFrame(self.root, self.ctx, self.on_logged_in), "вход", (380, 260))
+        self.root.resizable(False, False)
 
     def on_logged_in(self, user: User) -> None:
-        window_cls = ROLE_WINDOWS[user.role]
-        self.role_window = window_cls(self.ctx, user)
-        self.role_window.logoutRequested.connect(self.on_logout)
-        self.role_window.show()
-        if self.login_window is not None:
-            self.login_window.close()
-            self.login_window.deleteLater()
-            self.login_window = None
+        frame_cls = ROLE_FRAMES[user.role]
+        self.root.resizable(True, True)
+        self._set_screen(frame_cls(self.root, self.ctx, user, self.on_logout), user.role.label, (1240, 740))
 
     def on_logout(self) -> None:
-        if self.role_window is not None:
-            log.info("Выход: %s", self.role_window.user.login)
-        self.show_login()  # сначала показываем вход, чтобы приложение не закрылось
-        if self.role_window is not None:
-            self.role_window.close()
-            self.role_window.deleteLater()
-            self.role_window = None
+        if isinstance(self.current, RoleFrame):
+            log.info("Выход: %s", self.current.user.login)
+        self.show_login()
 
 
-def _install_translations(app: QApplication) -> None:
-    """Русская локаль и перевод стандартных диалогов Qt. Ошибка здесь не должна мешать запуску."""
-    try:
-        russian = QLocale(QLocale.Language.Russian, QLocale.Country.Russia)
-        QLocale.setDefault(russian)
-        translator = QTranslator(app)
-        path = QLibraryInfo.path(QLibraryInfo.LibraryPath.TranslationsPath)
-        if translator.load(russian, "qtbase", "_", path):
-            app.installTranslator(translator)
-        else:
-            log.warning("Перевод Qt (qtbase_ru) не найден в %s", path)
-    except Exception:  # noqa: BLE001
-        log.exception("Не удалось подключить русский перевод Qt")
+def _enable_dpi_awareness() -> None:
+    if sys.platform == "win32":
+        try:
+            import ctypes
+
+            ctypes.windll.shcore.SetProcessDpiAwareness(1)
+        except (AttributeError, OSError):
+            pass
 
 
-def create_application(argv: list[str]) -> QApplication:
-    app = QApplication.instance() or QApplication(argv)
-    app.setApplicationName(APP_NAME)
-    app.setStyle("Fusion")
-    app.setStyleSheet(APP_STYLE)
-    _install_translations(app)
-    return app
+def _report_callback_exception(exc_type, exc, tb) -> None:  # noqa: ANN001
+    log.critical("Необработанное исключение", exc_info=(exc_type, exc, tb))
+    messagebox.showerror("Ошибка", UNEXPECTED_ERROR_TEXT)
 
 
-def _install_excepthook() -> None:
-    def hook(exc_type, exc, tb) -> None:
-        log.critical("Необработанное исключение", exc_info=(exc_type, exc, tb))
-        if QApplication.instance() is not None:
-            QMessageBox.critical(None, "Ошибка", UNEXPECTED_ERROR_TEXT)
-
-    sys.excepthook = hook
+def create_root() -> tk.Tk:
+    _enable_dpi_awareness()
+    root = tk.Tk()
+    root.withdraw()
+    root.title(APP_NAME)
+    root.report_callback_exception = _report_callback_exception
+    setup_style(root)
+    return root
 
 
 def run() -> int:
     settings = load_settings()
     log_path = setup_logging(settings.log_dir)
     log.info("Запуск приложения")
-    _install_excepthook()
-    app = create_application(sys.argv)
-
+    root = create_root()
     try:
         ctx = build_context(settings)
     except Exception:
         log.exception("Не удалось открыть базу данных")
-        QMessageBox.critical(
-            None, "Ошибка запуска",
-            f"Не удалось открыть базу данных.\nПодробности в журнале: {log_path}",
-        )
+        messagebox.showerror("Ошибка запуска", f"Не удалось открыть базу данных.\nПодробности в журнале: {log_path}")
+        root.destroy()
         return 1
 
-    controller = AppController(ctx)
+    controller = AppController(root, ctx)
     try:
         if not controller.start():
+            root.destroy()
             return 0
         log.info("Приложение готово к работе")
-        return app.exec()
+        root.mainloop()
+        return 0
     finally:
         ctx.close()
         log.info("Завершение работы")

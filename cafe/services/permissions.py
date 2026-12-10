@@ -1,11 +1,11 @@
 """Права ролей. Проверка выполняется в сервисах, а не только в интерфейсе."""
 from __future__ import annotations
 
+import sqlite3
 from enum import StrEnum
 
-from sqlalchemy.orm import Session
-
 from cafe.models import EmployeeStatus, Role, User
+from cafe.repositories import UserRepository
 from cafe.services.errors import PermissionDenied
 
 
@@ -54,11 +54,11 @@ def can(user: User | None, action: Action) -> bool:
     )
 
 
-def require(session: Session, actor: User | None, action: Action) -> User:
-    """Перечитывает пользователя из БД и проверяет право. Возвращает актуальный объект в сессии."""
+def require(conn: sqlite3.Connection, actor: User | None, action: Action) -> User:
+    """Перечитывает пользователя из БД и проверяет право. Возвращает актуальный объект пользователя."""
     if actor is None:
         raise PermissionDenied("Требуется вход в систему.")
-    user = session.get(User, actor.id)
+    user = UserRepository(conn).get(actor.id)
     if user is None or user.status != EmployeeStatus.ACTIVE:
         raise PermissionDenied("Учётная запись недоступна. Выйдите и войдите заново.")
     if not can(user, action):

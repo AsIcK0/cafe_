@@ -6,7 +6,7 @@
 
 Запуск:
     python scripts/demo_data.py           — только если в БД ещё нет сотрудников
-    python scripts/demo_data.py --reset   — удалить текущую БД SQLite и файлы и создать заново
+    python scripts/demo_data.py --reset   — удалить текущую БД и файлы сотрудников и создать заново
 """
 from __future__ import annotations
 
@@ -23,7 +23,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from cafe.bootstrap import AppContext, build_context  # noqa: E402
 from cafe.config import load_settings  # noqa: E402
-from cafe.models import MenuItem, OrderStatus, PaymentMethod, Role, User  # noqa: E402
+from cafe.models import OrderStatus, PaymentMethod, Role, User  # noqa: E402
+from cafe.repositories import MenuRepository, TableRepository  # noqa: E402
 from cafe.services.clock import FixedClock  # noqa: E402
 from cafe.services.employee_service import EmployeeData  # noqa: E402
 from cafe.services.order_service import OrderData, OrderLine  # noqa: E402
@@ -55,7 +56,7 @@ def png_bytes(width: int, height: int, rgb: tuple[int, int, int]) -> bytes:
 
 
 def pdf_bytes(title: str) -> bytes:
-    """Минимальный одностраничный PDF (латиница — шрифт не нужен)."""
+    """Минимальный одностраничный PDF (латиница — встраивать шрифт не нужно)."""
     content = f"BT /F1 18 Tf 72 760 Td ({title}) Tj ET".encode("latin-1")
     objects = [
         b"<< /Type /Catalog /Pages 2 0 R >>",
@@ -78,13 +79,12 @@ def pdf_bytes(title: str) -> bytes:
     return bytes(out)
 
 
-def reset(ctx_settings) -> None:
-    url = ctx_settings.database_url
-    if not url.startswith("sqlite:///"):
-        raise SystemExit("--reset поддерживается только для SQLite. Очистите БД вручную.")
-    db_file = Path(url.removeprefix("sqlite:///"))
+def reset(settings) -> None:
+    if settings.db_path == ":memory:":
+        return
+    db_file = Path(settings.db_path)
     db_file.unlink(missing_ok=True)
-    shutil.rmtree(ctx_settings.data_dir / "files", ignore_errors=True)
+    shutil.rmtree(settings.data_dir / "files", ignore_errors=True)
     print(f"Удалены {db_file} и папка files.")
 
 
@@ -120,14 +120,13 @@ def make_shift(ctx: AppContext, admin: User, start_at: datetime, hours: int,
 
 
 def _table_ids(ctx: AppContext) -> dict[int, int]:
-    from cafe.models import CafeTable
-    with ctx.session_factory() as s:
-        return {t.number: t.id for t in s.query(CafeTable)}
+    with ctx.db.read() as conn:
+        return {t.number: t.id for t in TableRepository(conn).list_all()}
 
 
 def _menu(ctx: AppContext) -> dict[str, int]:
-    with ctx.session_factory() as s:
-        return {m.name: m.id for m in s.query(MenuItem)}
+    with ctx.db.read() as conn:
+        return {m.name: m.id for m in MenuRepository(conn).list_active()}
 
 
 def place_order(ctx: AppContext, clock: FixedClock, at: datetime, waiter: User, table_number: int,
@@ -153,7 +152,7 @@ def place_order(ctx: AppContext, clock: FixedClock, at: datetime, waiter: User, 
 
 def main() -> int:
     parser = argparse.ArgumentParser(description="Демо-данные ИС «Кафе»")
-    parser.add_argument("--reset", action="store_true", help="удалить текущую БД SQLite и файлы перед загрузкой")
+    parser.add_argument("--reset", action="store_true", help="удалить текущую БД и файлы сотрудников перед загрузкой")
     args = parser.parse_args()
 
     settings = load_settings()
@@ -218,7 +217,7 @@ def main() -> int:
         ctx.close()
 
     print("Демо-данные загружены.")
-    print(f"БД: {settings.database_url}")
+    print(f"БД: {settings.db_path}")
     print("Учётные записи (логин / пароль):")
     for login, password, role, last, first, *_ in EMPLOYEES:
         print(f"  {role.label:<14} {last + ' ' + first:<18} {login} / {password}")

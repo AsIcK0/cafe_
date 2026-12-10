@@ -44,7 +44,7 @@ def kind_label(kind: FileKind) -> str:
 def file_dialog_filter(kind: FileKind) -> str:
     """Фильтр для диалога выбора файла.
 
-    Расширения перечислены в обоих регистрах: на Linux диалог Qt учитывает регистр,
+    Расширения перечислены в обоих регистрах: на Linux диалог выбора файла учитывает регистр,
     и без этого файл вида IMG_0001.JPG не был бы виден.
     """
     patterns = " ".join(f"*{e}" for ext in _ALLOWED[kind] for e in (ext, ext.upper()))

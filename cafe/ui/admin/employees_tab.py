@@ -1,70 +1,58 @@
 """Раздел «Сотрудники»."""
 from __future__ import annotations
 
-from PySide6.QtWidgets import QHBoxLayout, QLabel, QPushButton, QVBoxLayout, QWidget
+import tkinter as tk
+from tkinter import ttk
 
 from cafe.bootstrap import AppContext
 from cafe.models import EmployeeStatus, User
 from cafe.ui.admin.employee_card import EmployeeCardDialog
-from cafe.ui.common.messages import run_safely, show_info
-from cafe.ui.common.tables import MUTED, Row, fill_table, make_table, open_dialog, selected_id
+from cafe.ui.common import messages
+from cafe.ui.common.widgets import MUTED, Row, Table, button_row
 
 
-class EmployeesTab(QWidget):
-    def __init__(self, ctx: AppContext, user: User) -> None:
-        super().__init__()
+class EmployeesTab(ttk.Frame):
+    def __init__(self, parent: tk.Misc, ctx: AppContext, user: User) -> None:
+        super().__init__(parent, padding=6)
         self.ctx = ctx
         self.user = user
-
-        new_button = QPushButton("Новый сотрудник")
-        new_button.clicked.connect(self.create_employee)
-        open_button = QPushButton("Открыть карточку")
-        open_button.clicked.connect(self.open_selected)
-        refresh_button = QPushButton("Обновить")
-        refresh_button.clicked.connect(self.refresh)
-        self.count_label = QLabel()
-
-        toolbar = QHBoxLayout()
-        toolbar.addWidget(new_button)
-        toolbar.addWidget(open_button)
-        toolbar.addWidget(refresh_button)
-        toolbar.addStretch(1)
-        toolbar.addWidget(self.count_label)
-
-        self.table = make_table(
-            ["ФИО", "Роль", "Телефон", "Логин", "Дата рождения", "Дата приёма", "Статус"], stretch_column=0
-        )
-        self.table.doubleClicked.connect(lambda _: self.open_selected())
-
-        layout = QVBoxLayout(self)
-        layout.addLayout(toolbar)
-        layout.addWidget(self.table, 1)
+        toolbar = ttk.Frame(self)
+        toolbar.pack(fill="x", pady=(0, 6))
+        button_row(toolbar, [("Новый сотрудник", self.create_employee), ("Открыть карточку", self.open_selected),
+                             ("Обновить", self.refresh)], side="left").pack(side="left")
+        self.count_label = ttk.Label(toolbar)
+        self.count_label.pack(side="right")
+        self.table = Table(self, [("ФИО", 280), ("Роль", 120), ("Телефон", 140), ("Логин", 100),
+                                  ("Дата рождения", 110), ("Дата приёма", 110), ("Статус", 90)], stretch=0, height=18)
+        self.table.pack(fill="both", expand=True)
+        self.table.on_activate(self.open_selected)
         self.refresh()
 
     def refresh(self) -> None:
-        users = run_safely(self, self.ctx.employees.list_employees, self.user)
+        users = messages.run_safely(self, self.ctx.employees.list_employees, self.user)
         if users is None:
             return
-        fill_table(self.table, [
-            Row(
-                u.id,
-                [u.full_name, u.role.label, u.phone, u.login, f"{u.birth_date:%d.%m.%Y}",
-                 f"{u.hire_date:%d.%m.%Y}", u.status.label],
-                color=MUTED if u.status == EmployeeStatus.FIRED else None,
-            )
+        self.table.fill([
+            Row(u.id, [u.full_name, u.role.label, u.phone, u.login, f"{u.birth_date:%d.%m.%Y}",
+                       f"{u.hire_date:%d.%m.%Y}", u.status.label],
+                color=MUTED if u.status == EmployeeStatus.FIRED else None)
             for u in users
         ])
         active = sum(1 for u in users if u.status == EmployeeStatus.ACTIVE)
-        self.count_label.setText(f"Всего: {len(users)}, работают: {active}")
+        self.count_label.configure(text=f"Всего: {len(users)}, работают: {active}")
 
     def create_employee(self) -> None:
-        open_dialog(self, lambda: EmployeeCardDialog(self.ctx, self.user, None, self))
+        dialog = messages.run_safely(self, EmployeeCardDialog, self, self.ctx, self.user, None)
+        if dialog is not None:
+            dialog.show()
         self.refresh()
 
     def open_selected(self) -> None:
-        user_id = selected_id(self.table)
+        user_id = self.table.selected_id()
         if user_id is None:
-            show_info(self, "Выберите сотрудника в списке.", title="Сотрудники")
+            messages.show_info(self, "Выберите сотрудника в списке.", title="Сотрудники")
             return
-        open_dialog(self, lambda: EmployeeCardDialog(self.ctx, self.user, user_id, self))
+        dialog = messages.run_safely(self, EmployeeCardDialog, self, self.ctx, self.user, user_id)
+        if dialog is not None:
+            dialog.show()
         self.refresh()

@@ -4,9 +4,8 @@ from __future__ import annotations
 from datetime import date
 
 import pytest
-from sqlalchemy import func, select
 
-from cafe.models import Role, User
+from cafe.models import Role
 from cafe.services.errors import PermissionDenied, ValidationError
 from cafe.services.file_storage import MAX_FILE_SIZE, FileKind, file_dialog_filter
 
@@ -87,7 +86,7 @@ def test_uppercase_extension_accepted(ctx, admin, make_data, files):
     ],
 )
 def test_file_dialog_filter_lists_both_cases(kind, expected):
-    """На Linux диалог Qt учитывает регистр: файлы с камеры (IMG_0001.JPG) должны быть видны."""
+    """На Linux диалог выбора файла учитывает регистр: файлы с камеры (IMG_0001.JPG) должны быть видны."""
     assert file_dialog_filter(kind).endswith(f"({expected})")
 
 
@@ -124,8 +123,8 @@ def test_failed_save_leaves_no_files_and_no_rows(ctx, admin, make_data):
     files_before = set(ctx.storage.base_dir.rglob("*.*"))
     _errors(ctx, admin, make_data(contract_file=None))
     assert set(ctx.storage.base_dir.rglob("*.*")) == files_before
-    with ctx.session_factory() as s:
-        assert s.scalar(select(func.count()).select_from(User)) == 1
+    with ctx.db.read() as conn:
+        assert conn.execute("SELECT count(*) FROM users").fetchone()[0] == 1
 
 
 @pytest.mark.parametrize("role", [Role.WAITER, Role.COOK])

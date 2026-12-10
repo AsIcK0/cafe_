@@ -1,33 +1,38 @@
-"""Базовое окно роли: шапка с именем пользователя и кнопкой «Выйти»."""
+"""Базовый экран роли: шапка с именем пользователя и кнопкой «Выйти»."""
 from __future__ import annotations
 
-from PySide6.QtCore import Signal
-from PySide6.QtWidgets import QHBoxLayout, QLabel, QMainWindow, QPushButton, QVBoxLayout, QWidget
+import tkinter as tk
+from collections.abc import Callable
+from tkinter import ttk
 
-from cafe import APP_NAME
 from cafe.bootstrap import AppContext
 from cafe.models import User
 
 
-class RoleWindow(QMainWindow):
-    logoutRequested = Signal()
+class RoleFrame(ttk.Frame):
+    title = ""
 
-    def __init__(self, ctx: AppContext, user: User, title: str) -> None:
-        super().__init__()
+    def __init__(self, parent: tk.Misc, ctx: AppContext, user: User, on_logout: Callable[[], None]) -> None:
+        super().__init__(parent, padding=8)
         self.ctx = ctx
         self.user = user
-        self.setWindowTitle(f"{APP_NAME} — {title}")
+        self._on_logout = on_logout
+        self.child_windows: list[tk.Toplevel] = []
 
-        user_label = QLabel(f"<b>{user.full_name}</b> · {user.role.label}")
-        self.logout_button = QPushButton("Выйти")
-        self.logout_button.clicked.connect(self.logoutRequested.emit)
+        header = ttk.Frame(self)
+        header.pack(fill="x", pady=(0, 6))
+        ttk.Label(header, text=user.full_name, style="Bold.TLabel").pack(side="left")
+        ttk.Label(header, text=f" · {user.role.label}").pack(side="left")
+        self.logout_button = ttk.Button(header, text="Выйти", command=self.logout)
+        self.logout_button.pack(side="right")
+        self.content = ttk.Frame(self)
+        self.content.pack(fill="both", expand=True)
 
-        header = QHBoxLayout()
-        header.addWidget(user_label, 1)
-        header.addWidget(self.logout_button)
+    def logout(self) -> None:
+        self._on_logout()
 
-        central = QWidget()
-        self.content_layout = QVBoxLayout(central)
-        self.content_layout.addLayout(header)
-        self.setCentralWidget(central)
-        self.resize(1200, 760)
+    def destroy(self) -> None:
+        for window in self.child_windows:
+            if window.winfo_exists():
+                window.destroy()
+        super().destroy()

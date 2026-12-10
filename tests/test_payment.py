@@ -4,10 +4,10 @@ from __future__ import annotations
 from datetime import timedelta
 
 import pytest
-from sqlalchemy import func, select
-from sqlalchemy.exc import IntegrityError
+from sqlite3 import IntegrityError
 
-from cafe.models import CashReceipt, Order, OrderStatus, PaymentMethod
+from cafe.models import OrderStatus, PaymentMethod
+from cafe.repositories import OrderRepository
 from cafe.repositories import receipts as receipts_module
 from cafe.services.errors import BusinessRuleError, NotFoundError, PermissionDenied
 
@@ -25,8 +25,8 @@ def ready_order(shift, staff, table_ids, insert_order):
 
 
 def _receipt_count(ctx) -> int:
-    with ctx.session_factory() as s:
-        return s.scalar(select(func.count()).select_from(CashReceipt))
+    with ctx.db.read() as conn:
+        return conn.execute("SELECT count(*) FROM cash_receipts").fetchone()[0]
 
 
 def test_payment_creates_receipt_and_marks_paid(ctx, staff, ready_order):
@@ -109,8 +109,8 @@ def test_receipt_and_status_in_one_transaction(ctx, staff, shift, table_ids, ins
     monkeypatch.setattr(receipts_module.ReceiptRepository, "next_number", lambda self: 1)
     with pytest.raises(IntegrityError):
         ctx.payments.pay_order(staff.waiters[0], second, PaymentMethod.CASH)
-    with ctx.session_factory() as s:
-        order = s.get(Order, second)
+    with ctx.db.read() as conn:
+        order = OrderRepository(conn).get(second)
         assert order.status == OrderStatus.READY and order.paid_at is None
     assert _receipt_count(ctx) == 1
 
@@ -129,8 +129,8 @@ def test_status_failure_rolls_back_receipt(ctx, staff, ready_order, monkeypatch)
         ctx.payments.pay_order(staff.waiters[0], ready_order, PaymentMethod.CASH)
     monkeypatch.setattr(payment_service.log, "info", original_info)
     assert _receipt_count(ctx) == 0
-    with ctx.session_factory() as s:
-        assert s.get(Order, ready_order).status == OrderStatus.READY
+    with ctx.db.read() as conn:
+        assert OrderRepository(conn).get(ready_order).status == OrderStatus.READY
 
 
 def test_paid_order_not_editable_by_admin(ctx, admin, staff, ready_order):

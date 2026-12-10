@@ -4,13 +4,12 @@ from __future__ import annotations
 import dataclasses
 import logging
 import re
+import sqlite3
 from dataclasses import dataclass
 from datetime import date
 from pathlib import Path
 
-from sqlalchemy.orm import Session
-
-from cafe.db import SessionFactory
+from cafe.db import Database
 from cafe.models import EmployeeStatus, Role, Shift, User
 from cafe.repositories import ShiftRepository, UserRepository
 from cafe.services.auth_service import MAX_PASSWORD_BYTES, hash_password
@@ -69,12 +68,12 @@ class FireResult:
 class EmployeeService:
     def __init__(
         self,
-        session_factory: SessionFactory,
+        db: Database,
         storage: FileStorage,
         clock: Clock,
         shifts: ShiftService,
     ) -> None:
-        self._sf = session_factory
+        self._db = db
         self._storage = storage
         self._clock = clock
         self._shifts = shifts
@@ -82,17 +81,17 @@ class EmployeeService:
     # ------------------------------------------------------------------ чтение
 
     def list_employees(self, actor: User) -> list[User]:
-        with self._sf() as session:
-            require(session, actor, Action.MANAGE_EMPLOYEES)
-            return UserRepository(session).list_all()
+        with self._db.read() as conn:
+            require(conn, actor, Action.MANAGE_EMPLOYEES)
+            return UserRepository(conn).list_all()
 
     def get_employee(self, actor: User, user_id: int) -> User:
-        with self._sf() as session:
-            require(session, actor, Action.MANAGE_EMPLOYEES)
-            return self._get(session, user_id)
+        with self._db.read() as conn:
+            require(conn, actor, Action.MANAGE_EMPLOYEES)
+            return self._get(conn, user_id)
 
-    def _get(self, session: Session, user_id: int) -> User:
-        user = UserRepository(session).get(user_id)
+    def _get(self, conn: sqlite3.Connection, user_id: int) -> User:
+        user = UserRepository(conn).get(user_id)
         if user is None:
             raise NotFoundError("Сотрудник не найден.")
         return user
@@ -103,16 +102,16 @@ class EmployeeService:
         """Сохраняет изменения карточки. Статус здесь не меняется — для этого есть увольнение."""
         old_files: list[str] = []
 
-        def work(session: Session) -> User:
-            admin = require(session, actor, Action.MANAGE_EMPLOYEES)
-            user = self._get(session, user_id)
-            errors = self.validate(session, data, existing=user)
+        def work(conn: sqlite3.Connection) -> User:
+            admin = require(conn, actor, Action.MANAGE_EMPLOYEES)
+            user = self._get(conn, user_id)
+            errors = self.validate(conn, data, existing=user)
             if data.role is not None and data.role != user.role:
                 if user.id == admin.id:
                     errors["role"] = "Нельзя изменить собственную роль."
-                elif user.role == Role.ADMIN and UserRepository(session).count_active_admins() <= 1:
+                elif user.role == Role.ADMIN and UserRepository(conn).count_active_admins() <= 1:
                     errors["role"] = "Нельзя изменить роль последнего администратора."
-                elif ShiftRepository(session).unfinished_for_user(user.id, self._clock.now()):
+                elif ShiftRepository(conn).unfinished_for_user(user.id, self._clock.now()):
                     errors["role"] = (
                         "Сотрудник назначен на текущую или будущие смены. "
                         "Сначала уберите его из состава этих смен."
@@ -138,7 +137,7 @@ class EmployeeService:
             if data.contract_file is not None:
                 old_files.append(user.contract_path)
                 user.contract_path = self._store(data.contract_file, FileKind.CONTRACT)
-            session.flush()
+            UserRepository(conn).update(user)
             log.info("%s изменил карточку сотрудника %s", admin.login, user.login)
             return user
 
@@ -148,18 +147,18 @@ class EmployeeService:
         return user
 
     def fire_employee(self, actor: User, user_id: int) -> FireResult:
-        with self._sf.begin() as session:
-            admin = require(session, actor, Action.MANAGE_EMPLOYEES)
-            user = self._get(session, user_id)
+        with self._db.transaction() as conn:
+            admin = require(conn, actor, Action.MANAGE_EMPLOYEES)
+            user = self._get(conn, user_id)
             if user.id == admin.id:
                 raise BusinessRuleError("Нельзя уволить самого себя.")
             if user.status == EmployeeStatus.FIRED:
                 raise BusinessRuleError("Сотрудник уже уволен.")
-            if user.role == Role.ADMIN and UserRepository(session).count_active_admins() <= 1:
+            if user.role == Role.ADMIN and UserRepository(conn).count_active_admins() <= 1:
                 raise BusinessRuleError("Нельзя уволить последнего администратора.")
             user.status = EmployeeStatus.FIRED
-            shifts, warnings = self._shifts.remove_user_from_future_shifts(session, user)
-            session.flush()
+            UserRepository(conn).update(user)
+            shifts, warnings = self._shifts.remove_user_from_future_shifts(conn, user)
             log.info("%s уволил сотрудника %s; снят со смен: %d", admin.login, user.login, len(shifts))
             return FireResult(user=user, removed_from_shifts=shifts, warnings=warnings)
 
@@ -168,32 +167,33 @@ class EmployeeService:
     def create_first_admin(self, data: EmployeeData) -> User:
         """Создание первого администратора при пустой БД. Роль и статус задаются принудительно."""
         data = dataclasses.replace(data, role=Role.ADMIN, status=EmployeeStatus.ACTIVE)
-        return self._run_with_files(lambda s: self._create_first_admin(s, data))
+        return self._run_with_files(lambda conn: self._create_first_admin(conn, data))
 
-    def _create_first_admin(self, session: Session, data: EmployeeData) -> User:
-        if UserRepository(session).count() > 0:
+    def _create_first_admin(self, conn: sqlite3.Connection, data: EmployeeData) -> User:
+        if UserRepository(conn).count() > 0:
             raise PermissionDenied("Администратор уже создан. Войдите в систему.")
-        user = self._create(session, data)
+        user = self._create(conn, data)
         log.info("Создан первый администратор: %s", user.login)
         return user
 
     def create_employee(self, actor: User, data: EmployeeData) -> User:
-        def work(session: Session) -> User:
-            admin = require(session, actor, Action.MANAGE_EMPLOYEES)
-            user = self._create(session, data)
+        def work(conn: sqlite3.Connection) -> User:
+            admin = require(conn, actor, Action.MANAGE_EMPLOYEES)
+            user = self._create(conn, data)
             log.info("%s создал сотрудника %s (%s)", admin.login, user.login, user.role)
             return user
 
         return self._run_with_files(work)
 
-    def _create(self, session: Session, data: EmployeeData) -> User:
-        errors = self.validate(session, data, existing=None)
+    def _create(self, conn: sqlite3.Connection, data: EmployeeData) -> User:
+        errors = self.validate(conn, data, existing=None)
         if data.status == EmployeeStatus.FIRED:
             errors["status"] = "Новый сотрудник создаётся со статусом «Работает»."
         if errors:
             raise ValidationError.from_fields(errors)
         assert data.photo_file and data.contract_file and data.role and data.status
         user = User(
+            id=0,
             last_name=data.last_name.strip(),
             first_name=data.first_name.strip(),
             middle_name=None if data.no_middle_name else data.middle_name.strip(),
@@ -210,7 +210,7 @@ class EmployeeService:
             contract_path=self._store(data.contract_file, FileKind.CONTRACT),
             created_at=self._clock.now(),
         )
-        return UserRepository(session).add(user)
+        return UserRepository(conn).add(user)
 
     # ------------------------------------------------------------------ файлы
 
@@ -220,11 +220,11 @@ class EmployeeService:
         return relative
 
     def _run_with_files(self, work):
-        """Выполняет work(session) в транзакции; при ошибке удаляет скопированные файлы."""
+        """Выполняет work(conn) в транзакции; при ошибке удаляет скопированные файлы."""
         self._stored_in_tx: list[str] = []
         try:
-            with self._sf.begin() as session:
-                return work(session)
+            with self._db.transaction() as conn:
+                return work(conn)
         except Exception:
             for relative in self._stored_in_tx:
                 self._storage.delete(relative)
@@ -234,7 +234,7 @@ class EmployeeService:
 
     # ------------------------------------------------------------------ проверка
 
-    def validate(self, session: Session, data: EmployeeData, existing: User | None) -> dict[str, str]:
+    def validate(self, conn: sqlite3.Connection, data: EmployeeData, existing: User | None) -> dict[str, str]:
         """Проверяет поля карточки. Возвращает {поле: сообщение}; пустой словарь — ошибок нет."""
         e: dict[str, str] = {}
         today = self._clock.today()
@@ -279,7 +279,7 @@ class EmployeeService:
             e["login"] = "Укажите логин."
         elif not _LOGIN_RE.match(login):
             e["login"] = "Логин: 3–50 символов — латинские буквы, цифры, точка, дефис, подчёркивание."
-        elif UserRepository(session).login_exists(login, exclude_id=existing.id if existing else None):
+        elif UserRepository(conn).login_exists(login, exclude_id=existing.id if existing else None):
             e["login"] = "Такой логин уже занят."
 
         if existing is None or data.password:

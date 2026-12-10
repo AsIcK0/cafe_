@@ -2,9 +2,7 @@
 from __future__ import annotations
 
 import pytest
-from sqlalchemy import update
-
-from cafe.models import EmployeeStatus, Role, User
+from cafe.models import EmployeeStatus, Role
 from cafe.services.errors import AuthenticationError, PermissionDenied
 
 
@@ -24,9 +22,11 @@ def test_second_first_admin_rejected(ctx, admin, make_data):
         ctx.employees.create_first_admin(make_data(login="other"))
 
 
-def test_password_stored_as_bcrypt_hash(ctx, admin):
-    assert admin.password_hash != "admin123"
-    assert admin.password_hash.startswith("$2")
+def test_password_stored_as_pbkdf2_hash(ctx, admin):
+    assert "admin123" not in admin.password_hash
+    algorithm, iterations, salt, key = admin.password_hash.split("$")
+    assert algorithm == "pbkdf2_sha256" and int(iterations) > 0
+    assert len(bytes.fromhex(salt)) == 16 and len(bytes.fromhex(key)) == 32
 
 
 def test_login_success(ctx, admin):
@@ -50,15 +50,33 @@ def test_login_fails(ctx, admin, login, password):
 
 def test_fired_employee_cannot_login(ctx, admin, make_data):
     waiter = ctx.employees.create_employee(admin, make_data(login="waiter", password="waiter123"))
-    with ctx.session_factory.begin() as s:
-        s.execute(update(User).where(User.id == waiter.id).values(status=EmployeeStatus.FIRED))
+    with ctx.db.transaction() as conn:
+        conn.execute("UPDATE users SET status = ? WHERE id = ?", (EmployeeStatus.FIRED.value, waiter.id))
     with pytest.raises(AuthenticationError, match="уволен"):
         ctx.auth.login("waiter", "waiter123")
 
 
 def test_wrong_password_of_fired_employee_does_not_reveal_status(ctx, admin, make_data):
     waiter = ctx.employees.create_employee(admin, make_data(login="waiter", password="waiter123"))
-    with ctx.session_factory.begin() as s:
-        s.execute(update(User).where(User.id == waiter.id).values(status=EmployeeStatus.FIRED))
+    with ctx.db.transaction() as conn:
+        conn.execute("UPDATE users SET status = ? WHERE id = ?", (EmployeeStatus.FIRED.value, waiter.id))
     with pytest.raises(AuthenticationError, match="Неверный"):
         ctx.auth.login("waiter", "bad-password")
+
+
+def test_pbkdf2_matches_reference_vector():
+    """PBKDF2-HMAC-SHA256 (hashlib) совпадает с эталоном RFC 7914 (раздел 11)."""
+    from cafe.services.auth_service import _derive
+
+    key = _derive("passwd", b"salt", 1)
+    assert key.hex() == "55ac046e56e3089fec1691c22544b605f94185216dde0465e68b9d57c20dacbc"
+
+
+def test_same_password_different_salt(ctx):
+    from cafe.services.auth_service import hash_password, verify_password
+
+    a, b = hash_password("secret123"), hash_password("secret123")
+    assert a != b
+    assert verify_password("secret123", a) and verify_password("secret123", b)
+    assert not verify_password("secret124", a)
+    assert not verify_password("secret123", "мусор")

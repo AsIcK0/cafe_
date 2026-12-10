@@ -1,10 +1,9 @@
 """Сохранение отчётов и ПКО: выбор пути в диалоге проводника."""
 from __future__ import annotations
 
+import tkinter as tk
 from pathlib import Path
-
-from PySide6.QtCore import QStandardPaths
-from PySide6.QtWidgets import QFileDialog, QWidget
+from tkinter import filedialog
 
 from cafe.models import Order
 from cafe.reports.data import ReportData
@@ -12,18 +11,22 @@ from cafe.reports.export import export_receipt, export_report
 from cafe.reports.receipt_pdf import receipt_filename
 from cafe.ui.common.messages import run_safely, show_info
 
-_FILTERS = {"pdf": "Документ PDF (*.pdf)", "xlsx": "Книга Excel (*.xlsx)"}
+_TYPES = {"pdf": ("Документ PDF", "*.pdf"), "xlsx": ("Книга Excel", "*.xlsx")}
 _last_dir: str | None = None
 
 
 def _default_dir() -> str:
-    return _last_dir or QStandardPaths.writableLocation(QStandardPaths.StandardLocation.DocumentsLocation)
+    if _last_dir:
+        return _last_dir
+    documents = Path.home() / "Documents"
+    return str(documents if documents.is_dir() else Path.home())
 
 
-def ask_save_path(parent: QWidget, default_name: str, fmt: str) -> Path | None:
+def ask_save_path(parent: tk.Misc, default_name: str, fmt: str) -> Path | None:
     global _last_dir
-    path, _ = QFileDialog.getSaveFileName(
-        parent, "Сохранить файл", str(Path(_default_dir()) / default_name), _FILTERS[fmt]
+    path = filedialog.asksaveasfilename(
+        parent=parent.winfo_toplevel(), title="Сохранить файл", initialdir=_default_dir(),
+        initialfile=default_name, defaultextension=f".{fmt}", filetypes=[_TYPES[fmt]],
     )
     if not path:
         return None
@@ -34,7 +37,7 @@ def ask_save_path(parent: QWidget, default_name: str, fmt: str) -> Path | None:
     return result
 
 
-def save_report(parent: QWidget, report: ReportData, fmt: str) -> Path | None:
+def save_report(parent: tk.Misc, report: ReportData, fmt: str) -> Path | None:
     path = ask_save_path(parent, report.default_filename(fmt), fmt)
     if path is None:
         return None
@@ -44,7 +47,7 @@ def save_report(parent: QWidget, report: ReportData, fmt: str) -> Path | None:
     return saved
 
 
-def save_receipt(parent: QWidget, order: Order) -> Path | None:
+def save_receipt(parent: tk.Misc, order: Order) -> Path | None:
     path = ask_save_path(parent, receipt_filename(order), "pdf")
     if path is None:
         return None

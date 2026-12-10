@@ -2,10 +2,10 @@
 from __future__ import annotations
 
 import logging
+import tkinter as tk
 from collections.abc import Callable
+from tkinter import messagebox
 from typing import TypeVar
-
-from PySide6.QtWidgets import QMessageBox, QWidget
 
 from cafe.services.errors import ServiceError
 
@@ -18,7 +18,11 @@ UNEXPECTED_ERROR_TEXT = (
 )
 
 
-def show_error(parent: QWidget | None, error: BaseException | str, title: str = "Ошибка") -> None:
+def _parent(widget: tk.Misc | None) -> tk.Misc | None:
+    return widget.winfo_toplevel() if widget is not None else None
+
+
+def show_error(parent: tk.Misc | None, error: BaseException | str, title: str = "Ошибка") -> None:
     if isinstance(error, ServiceError):
         text = error.message
     elif isinstance(error, str):
@@ -26,23 +30,22 @@ def show_error(parent: QWidget | None, error: BaseException | str, title: str = 
     else:
         log.error("Непредвиденная ошибка", exc_info=error)
         text = UNEXPECTED_ERROR_TEXT
-    QMessageBox.warning(parent, title, text)
+    messagebox.showwarning(title, text, parent=_parent(parent))
 
 
-def show_info(parent: QWidget | None, text: str, title: str = "Готово") -> None:
-    QMessageBox.information(parent, title, text)
+def show_info(parent: tk.Misc | None, text: str, title: str = "Готово") -> None:
+    messagebox.showinfo(title, text, parent=_parent(parent))
 
 
-def confirm(parent: QWidget | None, text: str, title: str = "Подтверждение", yes_text: str = "Да") -> bool:
-    box = QMessageBox(QMessageBox.Icon.Question, title, text, parent=parent)
-    yes = box.addButton(yes_text, QMessageBox.ButtonRole.YesRole)
-    no = box.addButton("Отмена", QMessageBox.ButtonRole.NoRole)
-    box.setDefaultButton(no)
-    box.exec()
-    return box.clickedButton() is yes
+def confirm(parent: tk.Misc | None, text: str, title: str = "Подтверждение") -> bool:
+    return messagebox.askyesno(title, text, icon=messagebox.WARNING, default=messagebox.NO, parent=_parent(parent))
 
 
-def run_safely(parent: QWidget | None, func: Callable[..., T], *args, **kwargs) -> T | None:
+def ask_yes_no(parent: tk.Misc | None, text: str, title: str) -> bool:
+    return messagebox.askyesno(title, text, parent=_parent(parent))
+
+
+def run_safely(parent: tk.Misc | None, func: Callable[..., T], *args, **kwargs) -> T | None:
     """Вызывает func; при ошибке показывает понятное сообщение и возвращает None."""
     try:
         return func(*args, **kwargs)

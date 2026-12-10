@@ -3,7 +3,6 @@ from __future__ import annotations
 
 from datetime import time, timedelta
 
-from openpyxl import load_workbook
 
 from cafe.models import OrderStatus, PaymentMethod, Role
 from cafe.reports.export import export_receipt, export_report
@@ -11,6 +10,7 @@ from cafe.services.order_service import OrderData, OrderLine
 from cafe.services.shift_service import ShiftData, build_shift_times
 
 from tests.conftest import NOW
+from tests.xlsx_reader import load_sheet
 
 
 def test_full_scenario(ctx, clock, make_data, table_ids, menu_ids, tmp_path):
@@ -66,7 +66,7 @@ def test_full_scenario(ctx, clock, make_data, table_ids, menu_ids, tmp_path):
         pdf = export_report(report, tmp_path / report.default_filename("pdf"))
         xlsx = export_report(report, tmp_path / report.default_filename("xlsx"))
         assert pdf.read_bytes().startswith(b"%PDF")
-        assert load_workbook(xlsx).active["A1"].value == report.title
+        assert load_sheet(xlsx)["A1"] == report.title
 
     revenue = {t.label.split(" (")[0]: t.amount_kop for t in reports[1].totals}
     assert revenue == {"Наличный расчёт": order.total_kop, "Безналичный расчёт": 0, "Итого выручка": order.total_kop}

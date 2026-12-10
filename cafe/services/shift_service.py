@@ -2,16 +2,15 @@
 from __future__ import annotations
 
 import logging
+import sqlite3
 from collections.abc import Iterable
 from dataclasses import dataclass, field
 from datetime import date, datetime, time, timedelta
 from enum import StrEnum
 
-from sqlalchemy.orm import Session
-
-from cafe.db import SessionFactory
+from cafe.db import Database
 from cafe.formatting import plural, shift_label
-from cafe.models import EmployeeStatus, Role, Shift, ShiftStaff, TableAssignment, User
+from cafe.models import EmployeeStatus, Role, Shift, User
 from cafe.repositories import OrderRepository, ShiftRepository, TableRepository, UserRepository
 from cafe.services.clock import Clock
 from cafe.services.errors import BusinessRuleError, NotFoundError, ValidationError
@@ -78,32 +77,32 @@ def composition_problems(staff: Iterable[User]) -> list[str]:
 
 
 class ShiftService:
-    def __init__(self, session_factory: SessionFactory, clock: Clock) -> None:
-        self._sf = session_factory
+    def __init__(self, db: Database, clock: Clock) -> None:
+        self._db = db
         self._clock = clock
 
     # ------------------------------------------------------------------ чтение
 
     def list_shifts(self, actor: User) -> list[Shift]:
-        with self._sf() as session:
-            require(session, actor, Action.MANAGE_SHIFTS)
-            return ShiftRepository(session).list_all()
+        with self._db.read() as conn:
+            require(conn, actor, Action.MANAGE_SHIFTS)
+            return ShiftRepository(conn).list_all()
 
     def get_shift(self, actor: User, shift_id: int) -> Shift:
-        with self._sf() as session:
-            require(session, actor, Action.MANAGE_SHIFTS)
-            return self._get(session, shift_id)
+        with self._db.read() as conn:
+            require(conn, actor, Action.MANAGE_SHIFTS)
+            return self._get(conn, shift_id)
 
     def get_active_shift(self) -> Shift | None:
         """Смена, в интервал которой попадает текущий момент."""
-        with self._sf() as session:
-            return ShiftRepository(session).find_active(self._clock.now())
+        with self._db.read() as conn:
+            return ShiftRepository(conn).find_active(self._clock.now())
 
     def assignable_staff(self, actor: User) -> list[User]:
         """Работающие официанты и повара — кандидаты в состав смены."""
-        with self._sf() as session:
-            require(session, actor, Action.MANAGE_SHIFTS)
-            return UserRepository(session).list_active_by_roles(list(STAFF_ROLES))
+        with self._db.read() as conn:
+            require(conn, actor, Action.MANAGE_SHIFTS)
+            return UserRepository(conn).list_active_by_roles(list(STAFF_ROLES))
 
     def state(self, shift: Shift) -> ShiftState:
         return shift_state(shift, self._clock.now())
@@ -111,57 +110,53 @@ class ShiftService:
     # ------------------------------------------------------------------ изменение
 
     def create_shift(self, actor: User, data: ShiftData) -> Shift:
-        with self._sf.begin() as session:
-            admin = require(session, actor, Action.MANAGE_SHIFTS)
-            self._validate(session, data, existing=None)
+        with self._db.transaction() as conn:
+            admin = require(conn, actor, Action.MANAGE_SHIFTS)
+            self._validate(conn, data, existing=None)
             assert data.start_at and data.end_at
-            shift = ShiftRepository(session).add(
-                Shift(start_at=data.start_at, end_at=data.end_at,
-                      created_by_id=admin.id, created_at=self._clock.now())
-            )
-            self._apply_staff(session, shift, data)
+            repo = ShiftRepository(conn)
+            shift_id = repo.add(data.start_at, data.end_at, admin.id, self._clock.now())
+            repo.replace_staff(shift_id, list(dict.fromkeys(data.staff_ids)), data.assignments)
+            shift = self._get(conn, shift_id)
             log.info("%s создал смену %s", admin.login, shift_label(shift))
-            shift_id = shift.id
-        return self._reload(shift_id)
+        return shift
 
     def update_shift(self, actor: User, shift_id: int, data: ShiftData) -> Shift:
-        with self._sf.begin() as session:
-            admin = require(session, actor, Action.MANAGE_SHIFTS)
-            shift = self._get(session, shift_id)
+        with self._db.transaction() as conn:
+            admin = require(conn, actor, Action.MANAGE_SHIFTS)
+            shift = self._get(conn, shift_id)
             if shift_state(shift, self._clock.now()) == ShiftState.FINISHED:
                 raise BusinessRuleError("Завершённую смену изменить нельзя.")
-            self._validate(session, data, existing=shift)
+            self._validate(conn, data, existing=shift)
             assert data.start_at and data.end_at
-            shift.start_at, shift.end_at = data.start_at, data.end_at
-            self._apply_staff(session, shift, data)
+            repo = ShiftRepository(conn)
+            repo.update_times(shift_id, data.start_at, data.end_at)
+            repo.replace_staff(shift_id, list(dict.fromkeys(data.staff_ids)), data.assignments)
+            shift = self._get(conn, shift_id)
             log.info("%s изменил смену %s", admin.login, shift_label(shift))
-        return self._reload(shift_id)
+        return shift
 
     def delete_shift(self, actor: User, shift_id: int) -> None:
-        with self._sf.begin() as session:
-            admin = require(session, actor, Action.MANAGE_SHIFTS)
-            shift = self._get(session, shift_id)
+        with self._db.transaction() as conn:
+            admin = require(conn, actor, Action.MANAGE_SHIFTS)
+            shift = self._get(conn, shift_id)
             if shift_state(shift, self._clock.now()) != ShiftState.FUTURE:
                 raise BusinessRuleError("Удалить можно только смену, которая ещё не началась.")
-            if OrderRepository(session).count_for_shift(shift_id):
+            if OrderRepository(conn).count_for_shift(shift_id):
                 raise BusinessRuleError("В смене есть заказы, удалить её нельзя.")
             label = shift_label(shift)
-            ShiftRepository(session).delete(shift)
+            ShiftRepository(conn).delete(shift_id)
             log.info("%s удалил смену %s", admin.login, label)
 
     # ------------------------------------------------------------------ внутреннее
 
-    def _get(self, session: Session, shift_id: int) -> Shift:
-        shift = ShiftRepository(session).get(shift_id)
+    def _get(self, conn: sqlite3.Connection, shift_id: int) -> Shift:
+        shift = ShiftRepository(conn).get(shift_id)
         if shift is None:
             raise NotFoundError("Смена не найдена.")
         return shift
 
-    def _reload(self, shift_id: int) -> Shift:
-        with self._sf() as session:
-            return self._get(session, shift_id)
-
-    def _validate(self, session: Session, data: ShiftData, existing: Shift | None) -> None:
+    def _validate(self, conn: sqlite3.Connection, data: ShiftData, existing: Shift | None) -> None:
         e: dict[str, str] = {}
         today = self._clock.today()
 
@@ -179,14 +174,14 @@ class ShiftService:
                     f"по {today + timedelta(days=HORIZON_DAYS):%d.%m.%Y}."
                 )
             if "time" not in e:
-                overlapping = ShiftRepository(session).find_overlapping(
+                overlapping = ShiftRepository(conn).find_overlapping(
                     data.start_at, data.end_at, exclude_id=existing.id if existing else None
                 )
                 if overlapping:
                     e["overlap"] = f"Смена пересекается со сменой {shift_label(overlapping[0])}."
 
         # состав
-        users_repo = UserRepository(session)
+        users_repo = UserRepository(conn)
         current_ids = {s.user_id for s in existing.staff} if existing else set()
         staff: list[User] = []
         for user_id in dict.fromkeys(data.staff_ids):  # без повторов, порядок сохраняется
@@ -204,7 +199,7 @@ class ShiftService:
             e["staff"] = "Состав смены: " + "; ".join(problems) + "."
 
         if existing is not None:
-            orders = OrderRepository(session)
+            orders = OrderRepository(conn)
             removed = current_ids - {u.id for u in staff}
             for user_id in removed:
                 if orders.count_for_staff(existing.id, user_id):
@@ -216,7 +211,7 @@ class ShiftService:
 
         # закрепление столиков
         waiter_ids = {u.id for u in staff if u.role == Role.WAITER}
-        tables = TableRepository(session)
+        tables = TableRepository(conn)
         for table_id, waiter_id in data.assignments.items():
             table = tables.get(table_id)
             if table is None:
@@ -229,44 +224,22 @@ class ShiftService:
         if e:
             raise ValidationError.from_fields(e)
 
-    def _apply_staff(self, session: Session, shift: Shift, data: ShiftData) -> None:
-        """Записывает состав и закрепления. Порядок важен из-за ограничений целостности."""
-        # 1) убрать старые закрепления
-        for assignment in list(shift.table_assignments):
-            shift.table_assignments.remove(assignment)
-        session.flush()
-        # 2) состав
-        wanted = list(dict.fromkeys(data.staff_ids))
-        for member in list(shift.staff):
-            if member.user_id not in wanted:
-                shift.staff.remove(member)
-        session.flush()
-        present = {m.user_id for m in shift.staff}
-        for user_id in wanted:
-            if user_id not in present:
-                shift.staff.append(ShiftStaff(user_id=user_id))
-        session.flush()
-        # 3) закрепления
-        for table_id, waiter_id in data.assignments.items():
-            shift.table_assignments.append(TableAssignment(table_id=table_id, waiter_id=waiter_id))
-        session.flush()
-
-    def remove_user_from_future_shifts(self, session: Session, user: User) -> tuple[list[Shift], list[str]]:
+    def remove_user_from_future_shifts(self, conn: sqlite3.Connection, user: User) -> tuple[list[Shift], list[str]]:
         """Снимает сотрудника с ещё не начавшихся смен.
 
         Возвращает (затронутые смены, предупреждения о нарушении правил состава).
         Вызывается из сервиса сотрудников внутри его транзакции.
         """
-        shifts = ShiftRepository(session).future_for_user(user.id, self._clock.now())
+        repo = ShiftRepository(conn)
+        shifts = repo.future_for_user(user.id, self._clock.now())
         warnings: list[str] = []
+        updated: list[Shift] = []
         for shift in shifts:
-            for assignment in [a for a in shift.table_assignments if a.waiter_id == user.id]:
-                shift.table_assignments.remove(assignment)
-            session.flush()
-            for member in [m for m in shift.staff if m.user_id == user.id]:
-                shift.staff.remove(member)
-            session.flush()
-            problems = composition_problems(m.user for m in shift.staff)
+            repo.remove_user(shift.id, user.id)
+            fresh = repo.get(shift.id)
+            assert fresh is not None
+            updated.append(fresh)
+            problems = composition_problems(m.user for m in fresh.staff)
             if problems:
-                warnings.append(f"Смена {shift_label(shift)}: " + "; ".join(problems) + ".")
-        return shifts, warnings
+                warnings.append(f"Смена {shift_label(fresh)}: " + "; ".join(problems) + ".")
+        return updated, warnings

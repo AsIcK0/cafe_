@@ -1,76 +1,70 @@
-"""Поле для файла: кнопка «Добавить» и перетаскивание файла мышью (drag-and-drop)."""
+"""Поле для файла: кнопка «Добавить» и перетаскивание файла из проводника (drag-and-drop)."""
 from __future__ import annotations
 
+import math
+import os
+import subprocess
+import sys
+import tkinter as tk
+from collections.abc import Callable
 from pathlib import Path
+from tkinter import filedialog, ttk
 
-from PySide6.QtCore import QMimeData, QSize, Qt, QUrl, Signal
-from PySide6.QtGui import QDesktopServices, QDragEnterEvent, QDragMoveEvent, QDropEvent, QPixmap
-from PySide6.QtWidgets import QFileDialog, QFrame, QHBoxLayout, QLabel, QPushButton, QVBoxLayout, QWidget
+from cafe.services.file_storage import IMAGE_EXTENSIONS, FileKind, allowed_extensions, check_file, kind_label
+from cafe.ui.common import messages
+from cafe.ui.common.dnd import enable_file_drop
 
-from cafe.services.file_storage import (
-    IMAGE_EXTENSIONS,
-    FileKind,
-    allowed_extensions,
-    check_file,
-    file_dialog_filter,
-    kind_label,
-)
-from cafe.ui.common.messages import show_error
-
-_STYLE = """
-QFrame#fileDropField { border: 2px dashed #9e9e9e; border-radius: 6px; background: #fafafa; }
-QFrame#fileDropField[dragOver="true"] { border-color: #1976d2; background: #e3f2fd; }
-QFrame#fileDropField[error="true"] { border-color: #c62828; }
-"""
+_NORMAL_BORDER = "#9e9e9e"
+_ERROR_BORDER = "#c62828"
+_FORMATS = {FileKind.PHOTO: "JPG, PNG", FileKind.CONTRACT: "PDF, JPG, PNG"}
 
 
-class FileDropField(QFrame):
-    fileChanged = Signal()
+def open_with_system(path: Path) -> None:
+    if sys.platform == "win32":
+        os.startfile(path)  # noqa: S606
+    elif sys.platform == "darwin":
+        subprocess.Popen(["open", str(path)])  # noqa: S603, S607
+    else:
+        subprocess.Popen(["xdg-open", str(path)])  # noqa: S603, S607
 
-    def __init__(self, kind: FileKind, parent: QWidget | None = None) -> None:
+
+class FileDropField(ttk.Frame):
+    PREVIEW = 160
+
+    def __init__(self, parent: tk.Misc, kind: FileKind, on_change: Callable[[], None] | None = None) -> None:
         super().__init__(parent)
-        self._kind = kind
+        self.kind = kind
+        self._on_change = on_change
         self._new_file: Path | None = None
         self._existing: Path | None = None
+        self._image: tk.PhotoImage | None = None
 
-        self.setObjectName("fileDropField")
-        self.setAcceptDrops(True)
-        self.setStyleSheet(_STYLE)
+        height = self.PREVIEW if kind == FileKind.PHOTO else self.PREVIEW // 2
+        self.box = tk.Frame(self, highlightthickness=2, highlightbackground=_NORMAL_BORDER,
+                            highlightcolor=_NORMAL_BORDER, background="#fafafa",
+                            width=self.PREVIEW + 40, height=height)
+        self.box.pack_propagate(False)
+        self.preview = tk.Label(self.box, background="#fafafa", foreground="#616161", justify="center",
+                                wraplength=self.PREVIEW)
+        self.preview.pack(expand=True, fill="both")
+        self.name_label = ttk.Label(self, style="Hint.TLabel", wraplength=self.PREVIEW + 40, justify="center")
+        buttons = ttk.Frame(self)
+        self.add_button = ttk.Button(buttons, text="Добавить", command=self.choose_file)
+        self.open_button = ttk.Button(buttons, text="Открыть", command=self._open)
+        self.add_button.pack(side="left", padx=2)
+        self.open_button.pack(side="left", padx=2)
 
-        self._preview_size = QSize(160, 160) if kind == FileKind.PHOTO else QSize(160, 90)
-        self._preview = QLabel()
-        self._preview.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        self._preview.setFixedSize(self._preview_size)
-        self._preview.setWordWrap(True)
-        self._preview.setStyleSheet("color: #616161;")
-        self._name = QLabel()
-        self._name.setWordWrap(True)
-        self._name.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        self._name.setStyleSheet("color: #424242; font-size: 11px;")
-
-        self.add_button = QPushButton("Добавить")
-        self.add_button.clicked.connect(self.choose_file)
-        self.open_button = QPushButton("Открыть")
-        self.open_button.clicked.connect(self._open_file)
-
-        buttons = QHBoxLayout()
-        buttons.addWidget(self.add_button)
-        buttons.addWidget(self.open_button)
-
-        layout = QVBoxLayout(self)
-        layout.addWidget(self._preview, alignment=Qt.AlignmentFlag.AlignHCenter)
-        layout.addWidget(self._name)
-        layout.addLayout(buttons)
+        self.box.pack()
+        self.name_label.pack(pady=(2, 0))
+        buttons.pack(pady=3)
+        self.drop_enabled = enable_file_drop(self.box, self.handle_drop)
+        self._read_only = False
         self._refresh()
 
     # ---------------------------------------------------------------- API
 
-    @property
-    def kind(self) -> FileKind:
-        return self._kind
-
     def new_file(self) -> Path | None:
-        """Файл, выбранный пользователем в этой форме (None — не менялся)."""
+        """Файл, выбранный в этой форме (None — не менялся)."""
         return self._new_file
 
     def current_file(self) -> Path | None:
@@ -82,94 +76,77 @@ class FileDropField(QFrame):
         self._refresh()
 
     def set_file(self, path: Path) -> bool:
-        error = check_file(path, self._kind)
+        error = check_file(path, self.kind)
         if error:
-            show_error(self, error)
+            messages.show_error(self, error)
             return False
         self._new_file = path
-        self._set_flag("error", False)
-        self.setToolTip("")
+        self.set_error(False)
         self._refresh()
-        self.fileChanged.emit()
+        if self._on_change:
+            self._on_change()
         return True
 
     def choose_file(self) -> None:
-        path, _ = QFileDialog.getOpenFileName(
-            self, f"{kind_label(self._kind)}: выбор файла", "", file_dialog_filter(self._kind)
+        patterns = " ".join(f"*{e} *{e.upper()}" for e in allowed_extensions(self.kind))
+        path = filedialog.askopenfilename(
+            parent=self, title=f"{kind_label(self.kind)}: выбор файла",
+            filetypes=[(f"{kind_label(self.kind)} ({_FORMATS[self.kind]})", patterns)],
         )
         if path:
             self.set_file(Path(path))
 
-    # ---------------------------------------------------------------- drag-and-drop
-
-    def _dropped_path(self, mime: QMimeData) -> Path | None:
-        if not mime.hasUrls():
-            return None
-        urls = mime.urls()
-        if len(urls) != 1 or not urls[0].isLocalFile():
-            return None
-        path = Path(urls[0].toLocalFile())
-        return path if path.suffix.lower() in allowed_extensions(self._kind) else None
-
-    def dragEnterEvent(self, event: QDragEnterEvent) -> None:
-        if self._dropped_path(event.mimeData()):
-            event.acceptProposedAction()
-            self._set_flag("dragOver", True)
-        else:
-            event.ignore()
-
-    def dragMoveEvent(self, event: QDragMoveEvent) -> None:
-        if self._dropped_path(event.mimeData()):
-            event.acceptProposedAction()
-        else:
-            event.ignore()
-
-    def dragLeaveEvent(self, event) -> None:
-        self._set_flag("dragOver", False)
-        super().dragLeaveEvent(event)
-
-    def dropEvent(self, event: QDropEvent) -> None:
-        self._set_flag("dragOver", False)
-        path = self._dropped_path(event.mimeData())
-        if path is None:
-            event.ignore()
+    def handle_drop(self, paths: list[Path]) -> None:
+        """Обработка брошенных на поле файлов (берётся первый)."""
+        if self._read_only or not paths:
             return
-        event.acceptProposedAction()
+        path = paths[0]
+        if path.suffix.lower() not in allowed_extensions(self.kind):
+            messages.show_error(self, f"{kind_label(self.kind)}: недопустимый формат. Допустимо: {_FORMATS[self.kind]}.")
+            return
         self.set_file(path)
+
+    def set_error(self, error: bool) -> None:
+        color = _ERROR_BORDER if error else _NORMAL_BORDER
+        self.box.configure(highlightbackground=color, highlightcolor=color)
+
+    def has_error(self) -> bool:
+        return self.box.cget("highlightbackground") == _ERROR_BORDER
+
+    def set_read_only(self, read_only: bool) -> None:
+        self._read_only = read_only
+        self.add_button.configure(state="disabled" if read_only else "normal")
 
     # ---------------------------------------------------------------- внутреннее
 
-    def _set_flag(self, name: str, value: bool) -> None:
-        self.setProperty(name, value)
-        self.style().unpolish(self)
-        self.style().polish(self)
-
     def _refresh(self) -> None:
         current = self.current_file()
-        self.open_button.setEnabled(current is not None and current.exists())
+        exists = current is not None and current.exists()
+        self.open_button.configure(state="normal" if exists else "disabled")
+        self._image = None
         if current is None:
-            self._preview.setPixmap(QPixmap())
-            self._preview.setText("Перетащите файл сюда\nили нажмите «Добавить»")
-            self._name.setText("")
+            hint = "Перетащите файл сюда\nили нажмите «Добавить»" if self.drop_enabled else "Нажмите «Добавить»"
+            self.preview.configure(image="", text=hint)
+            self.name_label.configure(text="")
             return
-        self._name.setText(current.name if self._new_file else "Файл сохранён в карточке")
-        if current.suffix.lower() in IMAGE_EXTENSIONS:
-            pixmap = QPixmap(str(current))
-            if pixmap.isNull():
-                self._preview.setText("Не удалось показать изображение")
-            else:
-                self._preview.setPixmap(
-                    pixmap.scaled(
-                        self._preview_size,
-                        Qt.AspectRatioMode.KeepAspectRatio,
-                        Qt.TransformationMode.SmoothTransformation,
-                    )
-                )
+        self.name_label.configure(text=current.name if self._new_file else "Файл сохранён в карточке")
+        suffix = current.suffix.lower()
+        if suffix == ".png":
+            try:
+                image = tk.PhotoImage(file=str(current))
+                factor = max(1, math.ceil(max(image.width(), image.height()) / self.PREVIEW))
+                self._image = image.subsample(factor) if factor > 1 else image
+                self.preview.configure(image=self._image, text="")
+                return
+            except tk.TclError:
+                pass
+        if suffix in IMAGE_EXTENSIONS:
+            # tkinter не умеет показывать JPEG без сторонних библиотек
+            self.preview.configure(image="", text=f"Изображение {suffix[1:].upper()}\n(откройте кнопкой «Открыть»)")
         else:
-            self._preview.setPixmap(QPixmap())
-            self._preview.setText("PDF-документ")
+            self.preview.configure(image="", text="PDF-документ")
 
-    def _open_file(self) -> None:
+    def _open(self) -> None:
         current = self.current_file()
         if current and current.exists():
-            QDesktopServices.openUrl(QUrl.fromLocalFile(str(current)))
+            messages.run_safely(self, open_with_system, current)
